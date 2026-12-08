@@ -1,8 +1,9 @@
 #include <WiFi.h>
 #include <WiFiManager.h>
-#include <esp32FOTA.h>
+#include <esp32FOTA.hpp>
 
-esp32FOTA esp32FOTA("esp32-device", "1.0.1", false);
+// Update this version number to match every new release tag (e.g., "1.0.2" for tag "v1.0.2")
+esp32FOTA esp32FOTA("esp32-device", "1.0.2", false);
 
 String manifest_url = String("https://github.") + "com/oriolpont/esp32-cloud-test/releases/latest/download/firmware.json";
 
@@ -29,4 +30,3 @@ void loop() {
   }
   delay(60000);
 }
-
