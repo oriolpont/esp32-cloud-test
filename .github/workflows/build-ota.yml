@@ -30,7 +30,7 @@ jobs:
 
       - name: Compile Firmware
         run: |
-          arduino-cli compile --fqbn esp32:esp32:esp32 --output-dir build firmware
+          arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc --output-dir build firmware
 
       - name: Generate Manifest JSON
         run: |
@@ -40,7 +40,7 @@ jobs:
           BIN_URL="${BIN_URL}com/$REPO/releases/download/$GITHUB_REF_NAME/firmware.ino.bin"
           cat <<EOF > build/firmware.json
           {
-            "type": "esp32-device",
+            "type": "esp32-c3-supermini",
             "version": "$VERSION",
             "url": "$BIN_URL"
           }
