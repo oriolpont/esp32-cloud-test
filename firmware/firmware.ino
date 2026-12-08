@@ -6,7 +6,9 @@
 #include <ArduinoJson.h>
 
 #define LED_PIN 8  // ESP32-C3 SuperMini onboard blue LED (active LOW)
-const char* FW_VERSION = "1.0.5";
+#ifndef FW_VERSION
+  #define FW_VERSION "0.0.0-dev"
+#endif
 
 // Two adjacent string literals are merged at compile time into one clean URL
 const char* manifest_url = "https://github.com" "/oriolpont/esp32-cloud-test/releases/latest/download/firmware.json";
