@@ -29,7 +29,10 @@ jobs:
 
       - name: Compile Firmware
         run: |
-          arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc --output-dir build firmware
+          VERSION=${GITHUB_REF_NAME#v}
+          arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
+            --build-property "compiler.cpp.extra_flags=-DFW_VERSION=\"$VERSION\"" \
+            --output-dir build firmware
 
       - name: Generate Manifest JSON
         run: |
