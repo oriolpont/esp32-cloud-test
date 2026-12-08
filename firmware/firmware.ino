@@ -7,7 +7,7 @@ const char* FW_VERSION = "1.0.4";
 
 esp32FOTA esp32FOTA("esp32-c3-supermini", FW_VERSION, false);
 
-String manifest_url = String("https://github.") + "com/oriolpont/esp32-cloud-test/releases/latest/download/firmware.json";
+String manifest_url = String("https://github.com/oriolpont/esp32-cloud-test/releases/latest/download/firmware.json");
 
 void setup() {
   Serial.begin(115200);
