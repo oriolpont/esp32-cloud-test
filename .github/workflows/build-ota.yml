@@ -1,0 +1,50 @@
+name: Build and Release ESP32 OTA
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 Core & Libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://github.io
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+          arduino-cli lib install "WiFiManager" "esp32FOTA" "ArduinoJson"
+
+      - name: Compile Firmware
+        run: |
+          arduino-cli compile --fqbn esp32:esp32:esp32 --output-dir build firmware
+
+      - name: Generate Manifest JSON
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          REPO=${{ github.repository }}
+          cat <<EOF > build/firmware.json
+          {
+            "type": "esp32-device",
+            "version": "$VERSION",
+            "url": "https://github.com"
+          }
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build/firmware.ino.bin
+            build/firmware.json
