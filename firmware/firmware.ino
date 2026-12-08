@@ -9,7 +9,7 @@
 const char* FW_VERSION = "1.0.5";
 
 // Two adjacent string literals are merged at compile time into one clean URL
-const char* manifest_url = "https://github." "com/oriolpont/esp32-cloud-test/releases/latest/download/firmware.json";
+const char* manifest_url = "https://github.com" "/oriolpont/esp32-cloud-test/releases/latest/download/firmware.json";
 
 void checkAndApplyOTA() {
   WiFiClientSecure client;
