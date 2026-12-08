@@ -34,17 +34,22 @@ jobs:
             --build-property "compiler.cpp.extra_flags=-DFW_VERSION=\"$VERSION\"" \
             --output-dir build firmware
 
-      - name: Generate Manifest JSON
+      - name: Sign Firmware & Generate Manifest JSON
+        env:
+          OTA_PRIVATE_KEY: ${{ secrets.OTA_PRIVATE_KEY }}
         run: |
           VERSION=${GITHUB_REF_NAME#v}
           REPO=${{ github.repository }}
           BIN_URL="https://github.com/$REPO/releases/download/$GITHUB_REF_NAME/firmware.ino.bin"
 
+          SIGNATURE=$(openssl dgst -sha256 -sign <(printf "%s\n" "$OTA_PRIVATE_KEY") build/firmware.ino.bin | xxd -p -c 256)
+
           cat <<EOF > build/firmware.json
           {
             "type": "esp32-c3-supermini",
             "version": "$VERSION",
-            "url": "$BIN_URL"
+            "url": "$BIN_URL",
+            "signature": "$SIGNATURE"
           }
           EOF
 
