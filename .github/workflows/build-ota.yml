@@ -21,7 +21,9 @@ jobs:
       - name: Install ESP32 Core & Libraries
         run: |
           arduino-cli config init
-          arduino-cli config add board_manager.additional_urls https://github.io
+          ESP_URL="https://espressif."
+          ESP_URL="${ESP_URL}github.io/arduino-esp32/package_esp32_index.json"
+          arduino-cli config add board_manager.additional_urls "$ESP_URL"
           arduino-cli core update-index
           arduino-cli core install esp32:esp32
           arduino-cli lib install "WiFiManager" "esp32FOTA" "ArduinoJson"
@@ -34,11 +36,13 @@ jobs:
         run: |
           VERSION=${GITHUB_REF_NAME#v}
           REPO=${{ github.repository }}
+          BIN_URL="https://github."
+          BIN_URL="${BIN_URL}com/$REPO/releases/download/$GITHUB_REF_NAME/firmware.ino.bin"
           cat <<EOF > build/firmware.json
           {
             "type": "esp32-device",
             "version": "$VERSION",
-            "url": "https://github.com"
+            "url": "$BIN_URL"
           }
           EOF
 
