@@ -30,7 +30,14 @@ jobs:
       - name: Compile Firmware
         run: |
           VERSION=${GITHUB_REF_NAME#v}
-          arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
+
+          # Use this line for ESP32-C3:
+          FQBN="esp32:esp32:esp32c3:CDCOnBoot=cdc"
+
+          # Uncomment the line below instead for ESP32-C6:
+          # FQBN="esp32:esp32:esp32c6:CDCOnBoot=cdc"
+
+          arduino-cli compile --fqbn "$FQBN" \
             --build-property "compiler.cpp.extra_flags=-DFW_VERSION=\"$VERSION\"" \
             --output-dir build firmware
 
