@@ -2,6 +2,7 @@
 #define DEBUG_SERIAL
 // #define OTA_AP_NAME "LivingRoom-Sensor-Setup"
 // #define OTA_RESET_PIN 9
+#define OTA_ENABLE_LOCAL_UPDATE
 
 #include "SecureOTA.h"
 
