@@ -29,7 +29,7 @@ Define any of these in `firmware.ino` **before** `#include "SecureOTA.h"` to ove
 | `OTA_WIFI_RECONNECT_MS` | `15000UL` | Minimum interval in milliseconds between Wi-Fi reconnect attempts if connection drops. |
 | `OTA_DOWNLOAD_TIMEOUT_MS` | `15000UL` | Inactivity timeout in milliseconds before aborting a stalled firmware download. |
 | `OTA_MAX_MANIFEST_BYTES` | `2048` | Maximum allowed `firmware.json` size in bytes. |
-| `OTA_MANIFEST_URL` | *auto-injected* | Override manifest URL for local USB flashes (injected automatically by GitHub Actions). |
+| `OTA_MANIFEST_URL` | *undefined* | Manifest URL for remote GitHub OTA (auto-injected by GitHub Actions; define in `firmware.ino` for initial USB flashes, or omit to disable remote OTA). |
 
 The following is an example `firmware.ino` in which we use the `onOTAStart` hook.
 
