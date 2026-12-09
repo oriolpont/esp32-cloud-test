@@ -6,31 +6,72 @@
 #include <WiFiClientSecure.h>
 #include <Update.h>
 #include <ArduinoJson.h>
+#include <vector>
 #include "mbedtls/pk.h"
 #include "mbedtls/sha256.h"
 
+// Injected automatically by GitHub Actions (-DFW_VERSION="1.0.6"); fallback for local USB tests
 #ifndef FW_VERSION
 #define FW_VERSION "0.0.0-dev"
 #endif
 
 // =========================================================================
-// OVERRIDABLE CONFIG MACROS (define in firmware.ino before #include)
+// HARDWARE & BOARD ASSUMPTIONS:
+// - Designed for standard ESP32-C3 and ESP32-C6 dev boards (e.g. SuperMini,
+//   DevKitM/C), which include the onboard BOOT button on GPIO 9 (active LOW).
+// - Identical C++ code for C3 and C6; only switch --fqbn in build-ota.yml:
+//     ESP32-C3: esp32:esp32:esp32c3:CDCOnBoot=cdc
+//     ESP32-C6: esp32:esp32:esp32c6:CDCOnBoot=cdc
+// - Cryptographic protocol: ECDSA with NIST P-256 curve, SHA-256 digest,
+//   ASN.1 DER signature encoding, and PEM SubjectPublicKeyInfo public key.
 // =========================================================================
+
+// =========================================================================
+// OVERRIDABLE CONFIG MACROS (define in firmware.ino BEFORE #include)
+// =========================================================================
+// #define DEBUG_SERIAL             // Enable USB Serial logging (zero overhead when omitted)
+// #define OTA_ENABLE_LOCAL_UPDATE  // Enable ECDSA-verified /update page in AP portal
+
 #ifndef OTA_AP_NAME
 #define OTA_AP_NAME "ESP32-OTA-Setup"
 #endif
 
+#ifndef OTA_AP_PASSWORD
+#define OTA_AP_PASSWORD nullptr  // Set to an 8+ char string (e.g. "12345678") for WPA2 AP protection
+#endif
+
 #ifndef OTA_RESET_PIN
-#define OTA_RESET_PIN 9  // Onboard BOOT button on ESP32-C3 and ESP32-C6 (-1 to disable)
+#define OTA_RESET_PIN 9  // Onboard BOOT button on standard ESP32-C3/C6 dev boards (-1 to disable)
 #endif
 
 #ifndef OTA_CHECK_INTERVAL_MS
-#define OTA_CHECK_INTERVAL_MS 300000UL  // 5 minutes
+#define OTA_CHECK_INTERVAL_MS 300000UL  // Check GitHub every 5 minutes (avoids rate limits & CPU churn)
 #endif
 
+#ifndef OTA_PORTAL_TIMEOUT_S
+#define OTA_PORTAL_TIMEOUT_S 180  // Wait 3 mins in setup AP before rebooting to retry saved Wi-Fi
+#endif
+
+#ifndef OTA_WIFI_RECONNECT_MS
+#define OTA_WIFI_RECONNECT_MS 15000UL  // Wait 15s between reconnect attempts so DHCP handshake can finish
+#endif
+
+#ifndef OTA_DOWNLOAD_TIMEOUT_MS
+#define OTA_DOWNLOAD_TIMEOUT_MS 15000UL  // Abort download if no bytes arrive for 15s (prevents loop hang)
+#endif
+
+#ifndef OTA_MAX_MANIFEST_BYTES
+#define OTA_MAX_MANIFEST_BYTES 2048  // Cap manifest at 2 KB to prevent heap exhaustion on bad responses
+#endif
+
+// =========================================================================
+// SERIAL LOGGING MACROS:
+// When DEBUG_SERIAL is omitted, every Serial call compiles to ((void)0),
+// saving flash space, RAM, and boot time on headless home devices.
+// =========================================================================
 #ifdef DEBUG_SERIAL
-  #define OTA_SERIAL_INIT()  do { Serial.begin(115200); delay(1500); } while(0)
-  #define OTA_SERIAL_FLUSH() Serial.flush()
+  #define OTA_SERIAL_INIT()  Serial.begin(115200)
+  #define OTA_SERIAL_FLUSH() Serial.flush()  // Wait for TX FIFO to drain before ESP.restart()
   #define OTA_LOG(x)         Serial.println(x)
   #define OTA_LOGF(...)      Serial.printf(__VA_ARGS__)
 #else
@@ -40,37 +81,49 @@
   #define OTA_LOGF(...)      ((void)0)
 #endif
 
-// =========================================================================
-// BOARD NOTE (ESP32-C3 vs ESP32-C6):
-// Identical C++ code for both chips. Only change --fqbn in build-ota.yml:
-//   - ESP32-C3: esp32:esp32:esp32c3:CDCOnBoot=cdc
-//   - ESP32-C6: esp32:esp32:esp32c6:CDCOnBoot=cdc
-// =========================================================================
+// Two adjacent string literals are merged at compile time into one clean URL
+static const char* OTA_MANIFEST_URL = "https://github.com" "/oriolpont/esp32-cloud-test/releases/latest/download/firmware.json";
 
-static const char* OTA_MANIFEST_URL = "https://github.com/oriolpont/esp32-cloud-test/releases/latest/download/firmware.json";
-
+// Primary ECDSA P-256 public key (must match OTA_PRIVATE_KEY in GitHub Secrets)
 static const char* OTA_PUBLIC_KEY_PRIMARY = R"EOF(
 -----BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEowvhwKeTBuW5poB3X+XOT5EJX5oj
-zkT0rsTENH7MhezVNXwLPuPLeGzwbBTf1+kRXHSdNavAfWCy5VOg+6/M1w==
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE...REPLACE_WITH_YOUR_PRIMARY_PUBLIC_KEY...
 -----END PUBLIC KEY-----
 )EOF";
 
+// Optional backup public key for key rotation (leave empty "" if unused).
+// Rotation procedure: 1) Put new pubkey here, sign release with OLD private key.
+// 2) Once devices update, swap OTA_PRIVATE_KEY in GitHub Secrets to the new key.
 static const char* OTA_PUBLIC_KEY_BACKUP = "";
+
+// Optional callback triggered right before an OTA flash begins (e.g. to shut off relays/heaters)
+static void (*onOTAStart)() = nullptr;
 
 static unsigned long _lastOtaCheck = 0;
 
-static int _hexStringToBytes(const char* hex, uint8_t* bytes, size_t maxLen) {
-  size_t len = strlen(hex);
-  if (len % 2 != 0 || (len / 2) > maxLen) return -1;
-  for (size_t i = 0; i < len / 2; i++) {
-    unsigned int byteVal;
-    if (sscanf(hex + 2 * i, "%2x", &byteVal) != 1) return -1;
-    bytes[i] = (uint8_t)byteVal;
-  }
-  return len / 2;
+// Strict single-character hex decoder (rejects malformed strings like "1G" that sscanf accepts)
+static int _hexCharToVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
 }
 
+static int _hexStringToBytes(const char* hex, uint8_t* bytes, size_t maxLen) {
+  if (!hex) return -1;
+  size_t len = strlen(hex);
+  if (len == 0 || (len % 2) != 0 || (len / 2) > maxLen) return -1;
+
+  for (size_t i = 0; i < len / 2; i++) {
+    int hi = _hexCharToVal(hex[2 * i]);
+    int lo = _hexCharToVal(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0) return -1;
+    bytes[i] = (uint8_t)((hi << 4) | lo);
+  }
+  return (int)(len / 2);
+}
+
+// Verifies a 32-byte SHA-256 hash against a PEM public key using ESP32 hardware mbedtls
 static bool _verifyWithSingleKey(const char* pubKeyPem, const uint8_t* hash, const uint8_t* sigBytes, int sigLen) {
   if (!pubKeyPem || strlen(pubKeyPem) < 20) return false;
 
@@ -83,6 +136,7 @@ static bool _verifyWithSingleKey(const char* pubKeyPem, const uint8_t* hash, con
     return false;
   }
 
+  // Expects ASN.1 DER encoded ECDSA signature (standard output of `openssl dgst -sha256 -sign`)
   ret = mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA256, hash, 32, sigBytes, sigLen);
   mbedtls_pk_free(&pk);
   return (ret == 0);
@@ -110,6 +164,8 @@ static bool _verifyOtaSignature(const uint8_t* hash, const char* sigHex) {
   return false;
 }
 
+// Polls the BOOT button during normal runtime; holding for 3s wipes saved Wi-Fi and opens setup AP.
+// Note: Do not hold GPIO 9 before power-on, as that traps the chip in the ROM bootloader.
 static void _checkResetButton() {
 #if OTA_RESET_PIN >= 0
   static unsigned long pressStart = 0;
@@ -119,7 +175,7 @@ static void _checkResetButton() {
     } else if (millis() - pressStart >= 3000) {
       OTA_LOG("[WiFi] Reset button held for 3s -> wiping Wi-Fi & rebooting...");
       WiFiManager wm;
-      wm.resetSettings();
+      wm.resetSettings();  // Synchronous NVS write; safe to reboot immediately after
       OTA_SERIAL_FLUSH();
       ESP.restart();
     }
@@ -128,15 +184,96 @@ static void _checkResetButton() {
   }
 #endif
 }
+#ifdef OTA_ENABLE_LOCAL_UPDATE
+// Replaces WiFiManager's built-in unsigned /update endpoint with an ECDSA-verified uploader.
+// Note: <input name='sig'> must appear BEFORE <input type='file'> so the server parses the
+// signature form field before the binary stream finishes in UPLOAD_FILE_END.
+static void _registerSignedLocalUpdate(WiFiManager& wm) {
+  static mbedtls_sha256_context localShaCtx;
+  static bool localUploadValid = false;
+
+  wm.server->on("/update", HTTP_GET, [&wm]() {
+    wm.server->send(200, "text/html",
+      "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+      "<title>Signed OTA Update</title></head><body style='font-family:sans-serif;max-width:420px;margin:2em auto'>"
+      "<h2>Signed Firmware Update</h2>"
+      "<form method='POST' action='/update' enctype='multipart/form-data'>"
+      "<p><label>ECDSA Signature (hex from firmware.json):<br>"
+      "<input type='text' name='sig' required style='width:100%;padding:6px'></label></p>"
+      "<p><label>Firmware Binary (.bin):<br>"
+      "<input type='file' name='firmware' accept='.bin' required></label></p>"
+      "<p><button type='submit' style='padding:8px 16px'>Verify &amp; Flash</button></p>"
+      "</form></body></html>");
+  });
+
+  wm.server->on("/update", HTTP_POST,
+    [&wm]() {
+      if (localUploadValid && Update.end(true) && Update.isFinished()) {
+        wm.server->send(200, "text/plain", "Signed OTA update successful! Rebooting...");
+        OTA_LOG("[Local OTA] Update successful! Rebooting...");
+        OTA_SERIAL_FLUSH();
+        delay(500);  // Brief pause so HTTP 200 response reaches the browser before Wi-Fi drops
+        ESP.restart();
+      } else {
+        Update.abort();
+        wm.server->send(403, "text/plain", "OTA rejected: invalid signature or flash error.");
+        OTA_LOG("[Local OTA] Update rejected!");
+      }
+    },
+    [&wm]() {
+      HTTPUpload& upload = wm.server->upload();
+      if (upload.status == UPLOAD_FILE_START) {
+        localUploadValid = false;
+        if (onOTAStart) onOTAStart();
+        OTA_LOGF("[Local OTA] Receiving: %s\n", upload.filename.c_str());
+        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+          OTA_LOG("[Local OTA] Not enough flash space.");
+          return;
+        }
+        mbedtls_sha256_init(&localShaCtx);
+        mbedtls_sha256_starts(&localShaCtx, 0);
+      } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (Update.isRunning()) {
+          mbedtls_sha256_update(&localShaCtx, upload.buf, upload.currentSize);
+          if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+            OTA_LOG("[Local OTA] Flash write error.");
+            Update.abort();
+          }
+        }
+      } else if (upload.status == UPLOAD_FILE_END) {
+        if (Update.isRunning()) {
+          uint8_t hash[32];
+          mbedtls_sha256_finish(&localShaCtx, hash);
+          mbedtls_sha256_free(&localShaCtx);
+
+          String sig = wm.server->arg("sig");
+          sig.trim();
+          if (_verifyOtaSignature(hash, sig.c_str())) {
+            localUploadValid = true;
+          } else {
+            Update.abort();
+          }
+        } else {
+          mbedtls_sha256_free(&localShaCtx);
+        }
+      } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        Update.abort();
+        mbedtls_sha256_free(&localShaCtx);
+      }
+    }
+  );
+}
+#endif
 
 static void checkAndApplyOTA() {
   if (WiFi.status() != WL_CONNECTED) return;
 
   WiFiClientSecure client;
-  client.setInsecure();
+  client.setInsecure();  // Transport encryption only; authenticity is enforced via ECDSA below
 
   HTTPClient http;
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);  // GitHub redirects releases to https://githubusercontent.com
+  http.setTimeout(OTA_DOWNLOAD_TIMEOUT_MS);
 
   OTA_LOG("[OTA] Checking GitHub for updates...");
   if (!http.begin(client, OTA_MANIFEST_URL)) return;
@@ -146,8 +283,17 @@ static void checkAndApplyOTA() {
     return;
   }
 
+  int manifestLen = http.getSize();
+  if (manifestLen > OTA_MAX_MANIFEST_BYTES) {
+    OTA_LOG("[OTA] Manifest too large, aborting.");
+    http.end();
+    return;
+  }
+
   String payload = http.getString();
   http.end();
+
+  if (payload.length() > OTA_MAX_MANIFEST_BYTES) return;
 
   JsonDocument doc;
   if (deserializeJson(doc, payload)) return;
@@ -161,6 +307,7 @@ static void checkAndApplyOTA() {
     return;
   }
 
+  // Allows both upgrades and intentional rollbacks whenever the latest GitHub tag differs
   if (String(remoteVersion) == String(FW_VERSION)) {
     OTA_LOGF("[OTA] Up to date (v%s).\n", FW_VERSION);
     return;
@@ -168,24 +315,31 @@ static void checkAndApplyOTA() {
 
   OTA_LOGF("[OTA] New version v%s found (current v%s)! Downloading...\n", remoteVersion, FW_VERSION);
 
+  if (onOTAStart) {
+    onOTAStart();
+  }
+
   WiFiClientSecure binClient;
   binClient.setInsecure();
 
   HTTPClient binHttp;
   binHttp.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  binHttp.setTimeout(OTA_DOWNLOAD_TIMEOUT_MS);
 
   if (!binHttp.begin(binClient, binUrl) || binHttp.GET() != 200) {
     binHttp.end();
     return;
   }
 
+  // Require a valid Content-Length so we know exact flash allocation size upfront
   int contentLength = binHttp.getSize();
   if (contentLength <= 0 || !Update.begin(contentLength)) {
-    OTA_LOG("[OTA] Not enough flash space.");
+    OTA_LOG("[OTA] Invalid size or not enough flash space.");
     binHttp.end();
     return;
   }
 
+  // Stream download into the inactive OTA partition while computing SHA-256 in a single pass
   mbedtls_sha256_context shaCtx;
   mbedtls_sha256_init(&shaCtx);
   mbedtls_sha256_starts(&shaCtx, 0);
@@ -193,22 +347,37 @@ static void checkAndApplyOTA() {
   WiFiClient* stream = binHttp.getStreamPtr();
   uint8_t buff[1024];
   size_t totalWritten = 0;
+  unsigned long lastDataTime = millis();
 
   while (binHttp.connected() && totalWritten < (size_t)contentLength) {
     size_t avail = stream->available();
     if (avail) {
+      // Clamp read size so we never read beyond the declared Content-Length
+      size_t remaining = (size_t)contentLength - totalWritten;
       size_t toRead = avail > sizeof(buff) ? sizeof(buff) : avail;
+      if (toRead > remaining) toRead = remaining;
+
       size_t bytesRead = stream->readBytes(buff, toRead);
-      mbedtls_sha256_update(&shaCtx, buff, bytesRead);
-      if (Update.write(buff, bytesRead) != bytesRead) {
-        OTA_LOG("[OTA] Flash write error.");
-        Update.abort();
-        mbedtls_sha256_free(&shaCtx);
-        binHttp.end();
-        return;
+      if (bytesRead > 0) {
+        lastDataTime = millis();
+        mbedtls_sha256_update(&shaCtx, buff, bytesRead);
+        if (Update.write(buff, bytesRead) != bytesRead) {
+          OTA_LOG("[OTA] Flash write error.");
+          Update.abort();
+          mbedtls_sha256_free(&shaCtx);
+          binHttp.end();
+          return;
+        }
+        totalWritten += bytesRead;
       }
-      totalWritten += bytesRead;
+    } else if (millis() - lastDataTime > OTA_DOWNLOAD_TIMEOUT_MS) {
+      OTA_LOG("[OTA] Download stalled (timeout). Aborting.");
+      Update.abort();
+      mbedtls_sha256_free(&shaCtx);
+      binHttp.end();
+      return;
     }
+    // Unconditional yield keeps FreeRTOS Wi-Fi/TCP tasks and Task Watchdog fed during bursts
     yield();
   }
 
@@ -223,6 +392,7 @@ static void checkAndApplyOTA() {
     return;
   }
 
+  // Verify ECDSA signature BEFORE calling Update.end() so unverified code is never activated
   if (!_verifyOtaSignature(hash, signatureHex)) {
     OTA_LOG("[OTA] Untrusted firmware rejected! Aborting.");
     Update.abort();
@@ -250,9 +420,20 @@ inline void setupSecureOTA() {
 #ifndef DEBUG_SERIAL
   wm.setDebugOutput(false);
 #endif
-  wm.setConfigPortalTimeout(180);
 
-  if (!wm.autoConnect(OTA_AP_NAME)) {
+#ifdef OTA_ENABLE_LOCAL_UPDATE
+  std::vector<const char*> menu = {"wifi", "info", "update", "exit"};
+  wm.setMenu(menu);
+  wm.setWebServerCallback([&wm]() { _registerSignedLocalUpdate(wm); });
+#else
+  // Strip WiFiManager's built-in unsigned /update endpoint from the captive portal
+  std::vector<const char*> menu = {"wifi", "info", "exit"};
+  wm.setMenu(menu);
+#endif
+
+  wm.setConfigPortalTimeout(OTA_PORTAL_TIMEOUT_S);
+
+  if (!wm.autoConnect(OTA_AP_NAME, OTA_AP_PASSWORD)) {
     OTA_LOG("[WiFi] Portal timeout -> rebooting to retry saved Wi-Fi...");
     OTA_SERIAL_FLUSH();
     ESP.restart();
@@ -267,9 +448,10 @@ inline void setupSecureOTA() {
 inline void loopSecureOTA() {
   _checkResetButton();
 
+  // Non-blocking Wi-Fi auto-recovery if the home router drops temporarily
   if (WiFi.status() != WL_CONNECTED) {
     static unsigned long lastReconnect = 0;
-    if (millis() - lastReconnect > 15000) {
+    if (millis() - lastReconnect > OTA_WIFI_RECONNECT_MS) {
       lastReconnect = millis();
       WiFi.reconnect();
     }
