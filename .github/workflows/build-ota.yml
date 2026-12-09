@@ -30,6 +30,8 @@ jobs:
       - name: Compile Firmware
         run: |
           VERSION=${GITHUB_REF_NAME#v}
+          REPO=${{ github.repository }}
+          MANIFEST_URL="https://github.com/$REPO/releases/latest/download/firmware.json"
 
           # Use this line for ESP32-C3:
           FQBN="esp32:esp32:esp32c3:CDCOnBoot=cdc"
@@ -38,7 +40,7 @@ jobs:
           # FQBN="esp32:esp32:esp32c6:CDCOnBoot=cdc"
 
           arduino-cli compile --fqbn "$FQBN" \
-            --build-property "compiler.cpp.extra_flags=-DFW_VERSION=\"$VERSION\"" \
+            --build-property "compiler.cpp.extra_flags=-DFW_VERSION=\"$VERSION\" -DOTA_MANIFEST_URL=\"$MANIFEST_URL\"" \
             --output-dir build firmware
 
       - name: Sign Firmware & Generate Manifest JSON
