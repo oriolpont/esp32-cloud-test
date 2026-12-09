@@ -81,22 +81,24 @@
   #define OTA_LOGF(...)      ((void)0)
 #endif
 
-// Two adjacent string literals are merged at compile time into one clean URL
-static const char* OTA_MANIFEST_URL = "https://github.com" "/oriolpont/esp32-cloud-test/releases/latest/download/firmware.json";
-
 // Primary ECDSA P-256 public key (must match OTA_PRIVATE_KEY in GitHub Secrets)
 static const char* OTA_PUBLIC_KEY_PRIMARY = R"EOF(
 -----BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE...REPLACE_WITH_YOUR_PRIMARY_PUBLIC_KEY...
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEowvhwKeTBuW5poB3X+XOT5EJX5oj
+zkT0rsTENH7MhezVNXwLPuPLeGzwbBTf1+kRXHSdNavAfWCy5VOg+6/M1w==
 -----END PUBLIC KEY-----
 )EOF";
 
 // Optional backup public key for key rotation (leave empty "" if unused).
-// Rotation procedure: 1) Put new pubkey here, sign release with OLD private key.
-// 2) Once devices update, swap OTA_PRIVATE_KEY in GitHub Secrets to the new key.
+// Key rotation procedure:
+//   1. Put new public key in OTA_PUBLIC_KEY_BACKUP (keep old key in PRIMARY).
+//   2. Publish a transitional release signed with the OLD private key.
+//   3. Once devices update, swap OTA_PRIVATE_KEY in GitHub Secrets to the new private key.
+//   4. In a follow-up release, promote the new key to OTA_PUBLIC_KEY_PRIMARY and clear BACKUP
+//      so the retired key is no longer trusted.
 static const char* OTA_PUBLIC_KEY_BACKUP = "";
 
-// Optional callback triggered right before an OTA flash begins (e.g. to shut off relays/heaters)
+// Optional callback triggered right after Update.begin() succeeds (e.g. to shut off relays/heaters)
 static void (*onOTAStart)() = nullptr;
 
 static unsigned long _lastOtaCheck = 0;
@@ -123,7 +125,7 @@ static int _hexStringToBytes(const char* hex, uint8_t* bytes, size_t maxLen) {
   return (int)(len / 2);
 }
 
-// Verifies a 32-byte SHA-256 hash against a PEM public key using ESP32 hardware mbedtls
+// Verifies a 32-byte SHA-256 hash against a PEM public key using mbedTLS
 static bool _verifyWithSingleKey(const char* pubKeyPem, const uint8_t* hash, const uint8_t* sigBytes, int sigLen) {
   if (!pubKeyPem || strlen(pubKeyPem) < 20) return false;
 
@@ -164,13 +166,25 @@ static bool _verifyOtaSignature(const uint8_t* hash, const char* sigHex) {
   return false;
 }
 
+// Restricts download URLs to GitHub hosts so a MITM cannot trigger LAN/SSRF requests
+static bool _isAllowedFirmwareUrl(const char* url) {
+  if (!url) return false;
+  static const char* ghPrefix  = "https://github.com" "/";
+  static const char* cdnPrefix = "https://githubusercontent.com" "/";
+  return (strncmp(url, ghPrefix, strlen(ghPrefix)) == 0 ||
+          strncmp(url, cdnPrefix, strlen(cdnPrefix)) == 0);
+}
+
 // Polls the BOOT button during normal runtime; holding for 3s wipes saved Wi-Fi and opens setup AP.
 // Note: Do not hold GPIO 9 before power-on, as that traps the chip in the ROM bootloader.
 static void _checkResetButton() {
 #if OTA_RESET_PIN >= 0
+  static bool isPressing = false;
   static unsigned long pressStart = 0;
+
   if (digitalRead(OTA_RESET_PIN) == LOW) {
-    if (pressStart == 0) {
+    if (!isPressing) {
+      isPressing = true;
       pressStart = millis();
     } else if (millis() - pressStart >= 3000) {
       OTA_LOG("[WiFi] Reset button held for 3s -> wiping Wi-Fi & rebooting...");
@@ -180,10 +194,11 @@ static void _checkResetButton() {
       ESP.restart();
     }
   } else {
-    pressStart = 0;
+    isPressing = false;
   }
 #endif
 }
+
 #ifdef OTA_ENABLE_LOCAL_UPDATE
 // Replaces WiFiManager's built-in unsigned /update endpoint with an ECDSA-verified uploader.
 // Note: <input name='sig'> must appear BEFORE <input type='file'> so the server parses the
@@ -199,7 +214,7 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
       "<h2>Signed Firmware Update</h2>"
       "<form method='POST' action='/update' enctype='multipart/form-data'>"
       "<p><label>ECDSA Signature (hex from firmware.json):<br>"
-      "<input type='text' name='sig' required style='width:100%;padding:6px'></label></p>"
+      "<input type='text' name='sig' maxlength='256' required style='width:100%;padding:6px'></label></p>"
       "<p><label>Firmware Binary (.bin):<br>"
       "<input type='file' name='firmware' accept='.bin' required></label></p>"
       "<p><button type='submit' style='padding:8px 16px'>Verify &amp; Flash</button></p>"
@@ -224,12 +239,12 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
       HTTPUpload& upload = wm.server->upload();
       if (upload.status == UPLOAD_FILE_START) {
         localUploadValid = false;
-        if (onOTAStart) onOTAStart();
         OTA_LOGF("[Local OTA] Receiving: %s\n", upload.filename.c_str());
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
           OTA_LOG("[Local OTA] Not enough flash space.");
           return;
         }
+        if (onOTAStart) onOTAStart();
         mbedtls_sha256_init(&localShaCtx);
         mbedtls_sha256_starts(&localShaCtx, 0);
       } else if (upload.status == UPLOAD_FILE_WRITE) {
@@ -248,7 +263,7 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
 
           String sig = wm.server->arg("sig");
           sig.trim();
-          if (_verifyOtaSignature(hash, sig.c_str())) {
+          if (sig.length() > 0 && sig.length() <= 256 && _verifyOtaSignature(hash, sig.c_str())) {
             localUploadValid = true;
           } else {
             Update.abort();
@@ -283,9 +298,10 @@ static void checkAndApplyOTA() {
     return;
   }
 
+  // Require a valid Content-Length within bounds so chunked/huge responses cannot exhaust RAM
   int manifestLen = http.getSize();
-  if (manifestLen > OTA_MAX_MANIFEST_BYTES) {
-    OTA_LOG("[OTA] Manifest too large, aborting.");
+  if (manifestLen <= 0 || manifestLen > OTA_MAX_MANIFEST_BYTES) {
+    OTA_LOG("[OTA] Invalid manifest size, aborting.");
     http.end();
     return;
   }
@@ -307,6 +323,11 @@ static void checkAndApplyOTA() {
     return;
   }
 
+  if (!_isAllowedFirmwareUrl(binUrl)) {
+    OTA_LOG("[OTA] Untrusted download host in manifest, aborting.");
+    return;
+  }
+
   // Allows both upgrades and intentional rollbacks whenever the latest GitHub tag differs
   if (String(remoteVersion) == String(FW_VERSION)) {
     OTA_LOGF("[OTA] Up to date (v%s).\n", FW_VERSION);
@@ -314,10 +335,6 @@ static void checkAndApplyOTA() {
   }
 
   OTA_LOGF("[OTA] New version v%s found (current v%s)! Downloading...\n", remoteVersion, FW_VERSION);
-
-  if (onOTAStart) {
-    onOTAStart();
-  }
 
   WiFiClientSecure binClient;
   binClient.setInsecure();
@@ -337,6 +354,11 @@ static void checkAndApplyOTA() {
     OTA_LOG("[OTA] Invalid size or not enough flash space.");
     binHttp.end();
     return;
+  }
+
+  // Invoke shutdown hook only after download is connected and Update.begin() has succeeded
+  if (onOTAStart) {
+    onOTAStart();
   }
 
   // Stream download into the inactive OTA partition while computing SHA-256 in a single pass
