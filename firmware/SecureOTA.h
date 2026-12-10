@@ -91,22 +91,25 @@
 //   (local /update and Wi-Fi provisioning still work).
 // #define OTA_MANIFEST_URL "https://github.com/..."
 
-// Primary ECDSA P-256 public key (must match OTA_PRIVATE_KEY in GitHub Secrets)
-static const char* OTA_PUBLIC_KEY_PRIMARY = R"EOF(
------BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEowvhwKeTBuW5poB3X+XOT5EJX5oj
-zkT0rsTENH7MhezVNXwLPuPLeGzwbBTf1+kRXHSdNavAfWCy5VOg+6/M1w==
------END PUBLIC KEY-----
-)EOF";
+// =========================================================================
+// ECDSA P-256 PUBLIC KEY CONFIGURATION:
+// Must be defined in firmware.ino BEFORE #include "SecureOTA.h" (or via
+// compiler flags). Compilation intentionally fails with #error if omitted.
+// =========================================================================
+#ifndef OTA_PUBLIC_KEY_PRIMARY
+  #error "OTA_PUBLIC_KEY_PRIMARY is not defined! Define it in firmware.ino before #include \"SecureOTA.h\"."
+#endif
 
-// Optional backup public key for key rotation (leave empty "" if unused).
+// Optional backup public key for key rotation (defaults to empty string if omitted).
 // Key rotation procedure:
-//   1. Put new public key in OTA_PUBLIC_KEY_BACKUP (keep old key in PRIMARY).
+//   1. Define OTA_PUBLIC_KEY_BACKUP with the new public key (keep old key in PRIMARY).
 //   2. Publish a transitional release signed with the OLD private key.
 //   3. Once devices update, swap OTA_PRIVATE_KEY in GitHub Secrets to the new private key.
-//   4. In a follow-up release, promote the new key to OTA_PUBLIC_KEY_PRIMARY and clear BACKUP
+//   4. In a follow-up release, promote the new key to OTA_PUBLIC_KEY_PRIMARY and remove BACKUP
 //      so the retired key is no longer trusted.
-static const char* OTA_PUBLIC_KEY_BACKUP = "";
+#ifndef OTA_PUBLIC_KEY_BACKUP
+  #define OTA_PUBLIC_KEY_BACKUP ""
+#endif
 
 // Optional callback triggered right after Update.begin() succeeds (e.g. to shut off relays/heaters)
 static void (*onOTAStart)() = nullptr;
