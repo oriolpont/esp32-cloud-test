@@ -25,13 +25,13 @@ jobs:
           arduino-cli config add board_manager.additional_urls "$ESP_URL"
           arduino-cli core update-index
           arduino-cli core install esp32:esp32@3.1.1
-          arduino-cli lib install "WiFiManager@2.0.17" "ArduinoJson@7.3.0"
+          arduino-cli lib install "WiFiManager@2.0.17"
 
       - name: Compile Firmware
         run: |
           VERSION=${GITHUB_REF_NAME#v}
           REPO=${{ github.repository }}
-          MANIFEST_URL="https://github.com/$REPO/releases/latest/download/firmware.json"
+          MANIFEST_URL="https://github.com/$REPO/releases/latest/download/firmware.txt"
 
           # Use this line for ESP32-C3:
           FQBN="esp32:esp32:esp32c3:CDCOnBoot=cdc"
@@ -43,7 +43,7 @@ jobs:
             --build-property "compiler.cpp.extra_flags=-DFW_VERSION=\"$VERSION\" -DOTA_MANIFEST_URL=\"$MANIFEST_URL\"" \
             --output-dir build firmware
 
-      - name: Sign Firmware & Generate Manifest JSON
+      - name: Sign Firmware & Generate Manifest
         env:
           OTA_PRIVATE_KEY: ${{ secrets.OTA_PRIVATE_KEY }}
         run: |
@@ -53,13 +53,10 @@ jobs:
 
           SIGNATURE=$(openssl dgst -sha256 -sign <(printf "%s\n" "$OTA_PRIVATE_KEY") build/firmware.ino.bin | xxd -p -c 256)
 
-          cat <<EOF > build/firmware.json
-          {
-            "type": "esp32-c3-supermini",
-            "version": "$VERSION",
-            "url": "$BIN_URL",
-            "signature": "$SIGNATURE"
-          }
+          cat <<EOF > build/firmware.txt
+          version=$VERSION
+          url=$BIN_URL
+          signature=$SIGNATURE
           EOF
 
       - name: Publish GitHub Release
@@ -67,4 +64,4 @@ jobs:
         with:
           files: |
             build/firmware.ino.bin
-            build/firmware.json
+            build/firmware.txt
