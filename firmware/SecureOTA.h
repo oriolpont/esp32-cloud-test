@@ -15,6 +15,13 @@
 #include "mbedtls/pk.h"
 #include "mbedtls/sha256.h"
 
+#ifdef OTA_VERIFY_TLS
+  #include <time.h>
+  // Mozilla Root CA bundle symbols already compiled inside the esp32:esp32 Arduino core
+  extern const uint8_t rootca_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
+  extern const uint8_t rootca_crt_bundle_end[]   asm("_binary_x509_crt_bundle_end");
+#endif
+
 // Injected automatically by GitHub Actions (-DFW_VERSION="1.0.6"); fallback for local USB tests
 #ifndef FW_VERSION
 #define FW_VERSION "0.0.0-dev"
@@ -45,6 +52,7 @@
 // =========================================================================
 // #define DEBUG_SERIAL             // Enable USB Serial logging (zero overhead when omitted)
 // #define OTA_ENABLE_LOCAL_UPDATE  // Enable ECDSA-verified /update page in AP portal
+// #define OTA_VERIFY_TLS           // Enable NTP clock sync + Mozilla Root CA TLS verification (~60 KB flash)
 // #define OTA_MANIFEST_URL "..."   // Auto-injected by GitHub Actions; define manually for initial USB flash
 
 #ifndef OTA_AP_NAME
@@ -164,6 +172,30 @@ static bool _verifyOtaSignature(const uint8_t* hash, const char* sigHex) {
   return false;
 }
 
+// Configures TLS either with full Mozilla Root CA bundle + NTP time sync (OTA_VERIFY_TLS)
+// or transport-only encryption (default, relies on ECDSA signature + WAN IP check).
+static bool _configureTlsClient(WiFiClientSecure& client) {
+#ifdef OTA_VERIFY_TLS
+  if (time(nullptr) < 1700000000) {
+    OTA_LOG("[OTA] Syncing NTP time for TLS certificate validation...");
+    configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+    unsigned long start = millis();
+    while (time(nullptr) < 1700000000 && millis() - start < 10000) {
+      delay(100);
+    }
+    if (time(nullptr) < 1700000000) {
+      OTA_LOG("[OTA] NTP sync failed -> aborting strict TLS connection.");
+      return false;
+    }
+  }
+  client.setCACertBundle(rootca_crt_bundle_start, rootca_crt_bundle_end - rootca_crt_bundle_start);
+  return true;
+#else
+  client.setInsecure();
+  return true;
+#endif
+}
+
 // Returns true ONLY if ip is a routable public WAN IPv4 address (blocks IPv6, RFC1918, loopback, link-local, CGNAT, multicast)
 static bool _isPublicWanIP(const IPAddress& ip) {
   if (ip.type() != IPv4) return false;
@@ -207,6 +239,8 @@ static bool _isWanUrl(const String& url) {
 
 // Performs an HTTPS GET while manually following up to 4 redirects and verifying every hop resolves to WAN
 static int _wanHttpsGet(WiFiClientSecure& client, HTTPClient& http, const String& initialUrl) {
+  if (!_configureTlsClient(client)) return -1;
+
   String currentUrl = initialUrl;
   const char* headerKeys[] = {"Location"};
   http.collectHeaders(headerKeys, 1);
@@ -345,8 +379,6 @@ static void checkAndApplyOTA() {
   if (WiFi.status() != WL_CONNECTED) return;
 
   WiFiClientSecure client;
-  client.setInsecure();  // Transport encryption only; authenticity is enforced via ECDSA below
-
   HTTPClient http;
   OTA_LOG("[OTA] Checking GitHub for updates...");
 
@@ -389,8 +421,6 @@ static void checkAndApplyOTA() {
   OTA_LOGF("[OTA] New version v%s found (current v%s)! Downloading...\n", remoteVersion, FW_VERSION);
 
   WiFiClientSecure binClient;
-  binClient.setInsecure();
-
   HTTPClient binHttp;
   if (_wanHttpsGet(binClient, binHttp, binUrl) != 200) {
     binHttp.end();
