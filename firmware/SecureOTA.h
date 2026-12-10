@@ -1,6 +1,9 @@
 #pragma once
 
 #include <WiFi.h>
+#ifndef DEBUG_SERIAL
+#define WM_NODEBUG  // Strips WiFiManager's internal debug strings at compile time
+#endif
 #include <WiFiManager.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
@@ -80,6 +83,13 @@
   #define OTA_LOG(x)         ((void)0)
   #define OTA_LOGF(...)      ((void)0)
 #endif
+
+// Intentionally undefined by default:
+// - GitHub Actions injects -DOTA_MANIFEST_URL="..." automatically on tag builds.
+// - For initial local USB flashes, either define OTA_MANIFEST_URL in firmware.ino
+//   before #include "SecureOTA.h", or leave it undefined to disable remote GitHub checks
+//   (local /update and Wi-Fi provisioning still work).
+// #define OTA_MANIFEST_URL "https://github.com/..."
 
 // Primary ECDSA P-256 public key (must match OTA_PRIVATE_KEY in GitHub Secrets)
 static const char* OTA_PUBLIC_KEY_PRIMARY = R"EOF(
@@ -208,17 +218,20 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
   static bool localUploadValid = false;
 
   wm.server->on("/update", HTTP_GET, [&wm]() {
-    wm.server->send(200, "text/html",
+    String html =
       "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
       "<title>Signed OTA Update</title></head><body style='font-family:sans-serif;max-width:420px;margin:2em auto'>"
       "<h2>Signed Firmware Update</h2>"
+      "<p style='font-size:0.9em;color:#555'>Note: Captive portal browsers on phones often block file uploads. "
+      "If the file picker does not open, visit <b>http://" + WiFi.softAPIP().toString() + "/update</b> in a regular browser.</p>"
       "<form method='POST' action='/update' enctype='multipart/form-data'>"
       "<p><label>ECDSA Signature (hex from firmware.json):<br>"
       "<input type='text' name='sig' maxlength='256' required style='width:100%;padding:6px'></label></p>"
       "<p><label>Firmware Binary (.bin):<br>"
       "<input type='file' name='firmware' accept='.bin' required></label></p>"
       "<p><button type='submit' style='padding:8px 16px'>Verify &amp; Flash</button></p>"
-      "</form></body></html>");
+      "</form></body></html>";
+    wm.server->send(200, "text/html", html);
   });
 
   wm.server->on("/update", HTTP_POST,
@@ -280,6 +293,7 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
 }
 #endif
 
+#ifdef OTA_MANIFEST_URL
 static void checkAndApplyOTA() {
   if (WiFi.status() != WL_CONNECTED) return;
 
@@ -429,6 +443,7 @@ static void checkAndApplyOTA() {
     OTA_LOGF("[OTA] Update failed: #%d\n", Update.getError());
   }
 }
+#endif
 
 inline void setupSecureOTA() {
   OTA_SERIAL_INIT();
@@ -439,9 +454,6 @@ inline void setupSecureOTA() {
 #endif
 
   WiFiManager wm;
-#ifndef DEBUG_SERIAL
-  wm.setDebugOutput(false);
-#endif
 
 #ifdef OTA_ENABLE_LOCAL_UPDATE
   std::vector<const char*> menu = {"wifi", "info", "update", "exit"};
@@ -463,8 +475,12 @@ inline void setupSecureOTA() {
 
   OTA_LOGF("[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
 
+#ifdef OTA_MANIFEST_URL
   checkAndApplyOTA();
   _lastOtaCheck = millis();
+#else
+  OTA_LOG("[OTA] OTA_MANIFEST_URL not defined -> remote GitHub OTA disabled.");
+#endif
 }
 
 inline void loopSecureOTA() {
@@ -480,8 +496,10 @@ inline void loopSecureOTA() {
     return;
   }
 
+#ifdef OTA_MANIFEST_URL
   if (millis() - _lastOtaCheck >= OTA_CHECK_INTERVAL_MS) {
     _lastOtaCheck = millis();
     checkAndApplyOTA();
   }
+#endif
 }
