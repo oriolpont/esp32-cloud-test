@@ -96,15 +96,6 @@
   #define OTA_LOGF(...)      ((void)0)
 #endif
 
-// Intentionally undefined by default:
-// - GitHub Actions injects -DOTA_MANIFEST_URL="..." automatically on tag builds.
-// - For initial local USB flashes, either define OTA_MANIFEST_URL in firmware.ino
-//   before #include "SecureOTA.h", or leave it undefined to disable remote GitHub checks
-//   (local /update and Wi-Fi provisioning still work).
-// #define OTA_MANIFEST_URL "https://github.com/..."
-
-
-
 // Optional callback triggered right after Update.begin() succeeds (e.g. to shut off relays)
 static void (*onOTAStart)() = nullptr;
 
