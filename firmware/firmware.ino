@@ -16,18 +16,19 @@ zkT0rsTENH7MhezVNXwLPuPLeGzwbBTf1+kRXHSdNavAfWCy5VOg+6/M1w==
 const char* OTA_PUBLIC_KEY_BACKUP = "";
 #include "SecureOTA.h"
 
-#define STATUS_LED 8
+#define STATUS_LED 8  // Active-LOW blue LED on ESP32-C3 SuperMini
 
 void setup() {
-  // Register the hook BEFORE setupSecureOTA() so boot-time updates trigger it too
-  onOTAStart = []() {
-    // Safe-shutdown function called automatically right after Update.begin() succeeds
-    digitalWrite(STATUS_LED, LOW);  // Turn on LED solid to indicate firmware flash in progress
-  };
-  setupSecureOTA();
-  // Your device setup here
+  // 1. Initialize hardware pins FIRST so onOTAStart can use them during boot-time OTA
   pinMode(STATUS_LED, OUTPUT);
-  digitalWrite(STATUS_LED, HIGH);
+  digitalWrite(STATUS_LED, HIGH);  // LED OFF initially
+
+  // 2. Register hook BEFORE setupSecureOTA()
+  onOTAStart = []() {
+    digitalWrite(STATUS_LED, LOW);   // Solid ON while downloading & flashing firmware
+  };
+
+  setupSecureOTA();
 }
 
 void loop() {
