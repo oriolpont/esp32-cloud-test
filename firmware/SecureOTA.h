@@ -10,7 +10,6 @@
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <Update.h>
-#include <ArduinoJson.h>
 #include <vector>
 #include "mbedtls/pk.h"
 #include "mbedtls/sha256.h"
@@ -108,6 +107,23 @@
 static void (*onOTAStart)() = nullptr;
 
 static unsigned long _lastOtaCheck = 0;
+
+// Extracts the value for "key=" from a newline-delimited key=value manifest
+static String _getManifestValue(const String& payload, const char* key) {
+  String prefix = String(key) + "=";
+  int start = 0;
+  while (start < (int)payload.length()) {
+    int end = payload.indexOf('\n', start);
+    if (end < 0) end = payload.length();
+    String line = payload.substring(start, end);
+    line.trim();
+    if (line.startsWith(prefix)) {
+      return line.substring(prefix.length());
+    }
+    start = end + 1;
+  }
+  return "";
+}
 
 // Strict single-character hex decoder (rejects malformed strings like "1G" that sscanf accepts)
 static int _hexCharToVal(char c) {
@@ -308,7 +324,7 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
       "<p style='font-size:0.9em;color:#555'>Note: Captive portal browsers on phones often block file uploads. "
       "If the file picker does not open, visit <b>http://" + WiFi.softAPIP().toString() + "/update</b> in a regular browser.</p>"
       "<form method='POST' action='/update' enctype='multipart/form-data'>"
-      "<p><label>ECDSA Signature (hex from firmware.json):<br>"
+      "<p><label>ECDSA Signature (hex from firmware.txt):<br>"
       "<input type='text' name='sig' maxlength='256' required style='width:100%;padding:6px'></label></p>"
       "<p><label>Firmware Binary (.bin):<br>"
       "<input type='file' name='firmware' accept='.bin' required></label></p>"
@@ -400,20 +416,17 @@ static void checkAndApplyOTA() {
 
   if (payload.length() > OTA_MAX_MANIFEST_BYTES) return;
 
-  JsonDocument doc;
-  if (deserializeJson(doc, payload)) return;
-
-  const char* remoteVersion = doc["version"];
-  const char* binUrl = doc["url"];
-  const char* signatureHex = doc["signature"];
-
-  if (!remoteVersion || !binUrl || !signatureHex) {
+  String remoteVersion = _getManifestValue(payload, "version");
+  String binUrl        = _getManifestValue(payload, "url");
+  String signatureHex  = _getManifestValue(payload, "signature");
+  
+  if (remoteVersion.length() == 0 || binUrl.length() == 0 || signatureHex.length() == 0) {
     OTA_LOG("[OTA] Missing version, url, or signature in manifest.");
     return;
   }
 
   // Allows both upgrades and intentional rollbacks whenever the latest GitHub tag differs
-  if (String(remoteVersion) == String(FW_VERSION)) {
+  if (remoteVersion == FW_VERSION) {
     OTA_LOGF("[OTA] Up to date (v%s).\n", FW_VERSION);
     return;
   }
@@ -494,7 +507,7 @@ static void checkAndApplyOTA() {
   }
 
   // Verify ECDSA signature BEFORE calling Update.end() so unverified code is never activated
-  if (!_verifyOtaSignature(hash, signatureHex)) {
+  if (!_verifyOtaSignature(hash, signatureHex.c_str())) {
     OTA_LOG("[OTA] Untrusted firmware rejected! Aborting.");
     Update.abort();
     return;
