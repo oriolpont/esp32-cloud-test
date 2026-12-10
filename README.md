@@ -49,7 +49,7 @@ Key rotation procedure:
 
 ## OTA callback
 
-The OTA procedure is synchronous; it yields to the scheduler, but it will block the main app loop while it runs. There is an optional callback hook, e.g., for cleaning up before the upgrade-reboot. The following is an example `firmware.ino` in which we use the `onOTAStart` hook.
+The OTA procedure is synchronous; it yields to the scheduler, but it will block the main app loop while it runs. The callback hook `onOTAStart` can be used for, e.g., cleaning up before the upgrade-reboot. See the following `firmware.ino` example.
 
 ```
 // Optional overrides before #include "SecureOTA.h"
