@@ -32,10 +32,20 @@
 // =========================================================================
 
 // =========================================================================
+// PUBLIC KEY GUARD:
+// Paste your PEM public key into OTA_PUBLIC_KEY_PRIMARY in firmware.ino
+// and #define OTA_PUBKEY_SET before #include "SecureOTA.h".
+// =========================================================================
+#ifndef OTA_PUBKEY_SET
+  #error "OTA public key not set! Paste your PEM public key into OTA_PUBLIC_KEY_PRIMARY and #define OTA_PUBKEY_SET before #include \"SecureOTA.h\"."
+#endif
+
+// =========================================================================
 // OVERRIDABLE CONFIG MACROS (define in firmware.ino BEFORE #include)
 // =========================================================================
 // #define DEBUG_SERIAL             // Enable USB Serial logging (zero overhead when omitted)
 // #define OTA_ENABLE_LOCAL_UPDATE  // Enable ECDSA-verified /update page in AP portal
+// #define OTA_MANIFEST_URL "..."   // Auto-injected by GitHub Actions; define manually for initial USB flash
 
 #ifndef OTA_AP_NAME
 #define OTA_AP_NAME "ESP32-OTA-Setup"
@@ -93,14 +103,7 @@
 //   (local /update and Wi-Fi provisioning still work).
 // #define OTA_MANIFEST_URL "https://github.com/..."
 
-// =========================================================================
-// ECDSA P-256 PUBLIC KEY CONFIGURATION:
-// Must be defined in firmware.ino BEFORE #include "SecureOTA.h" (or via
-// compiler flags). Compilation intentionally fails with #error if omitted.
-// =========================================================================
-#ifndef OTA_PUBKEY_SET
-  #error "OTA public key not set! Paste your PEM public key into OTA_PUBLIC_KEY_PRIMARY and #define OTA_PUBKEY_SET before #include \"SecureOTA.h\"."
-#endif
+
 
 // Optional callback triggered right after Update.begin() succeeds (e.g. to shut off relays)
 static void (*onOTAStart)() = nullptr;
