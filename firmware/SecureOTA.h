@@ -164,8 +164,9 @@ static bool _verifyOtaSignature(const uint8_t* hash, const char* sigHex) {
   return false;
 }
 
-// Returns true ONLY if ip is a routable public WAN IPv4 address (blocks RFC1918, loopback, link-local, CGNAT, multicast)
+// Returns true ONLY if ip is a routable public WAN IPv4 address (blocks IPv6, RFC1918, loopback, link-local, CGNAT, multicast)
 static bool _isPublicWanIP(const IPAddress& ip) {
+  if (ip.type() != IPv4) return false;
   uint8_t b0 = ip[0], b1 = ip[1];
   if (b0 == 0) return false;                              // 0.0.0.0/8 (current network)
   if (b0 == 10) return false;                             // 10.0.0.0/8 (RFC1918 private)
@@ -211,6 +212,7 @@ static int _wanHttpsGet(WiFiClientSecure& client, HTTPClient& http, const String
   http.collectHeaders(headerKeys, 1);
   http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
   http.setTimeout(OTA_DOWNLOAD_TIMEOUT_MS);
+  http.setUserAgent("ESP32-SecureOTA/" FW_VERSION);
 
   for (int hop = 0; hop < 5; hop++) {
     if (!_isWanUrl(currentUrl)) return -1;
@@ -257,11 +259,12 @@ static void _checkResetButton() {
 
 #ifdef OTA_ENABLE_LOCAL_UPDATE
 // Replaces WiFiManager's built-in unsigned /update endpoint with an ECDSA-verified uploader.
-// Note: <input name='sig'> must appear BEFORE <input type='file'> so the server parses the
-// signature form field before the binary stream finishes in UPLOAD_FILE_END.
+// Signature verification runs in the HTTP_POST completion handler after the entire multipart
+// request has been parsed, avoiding any form-field ordering ambiguity across browsers.
 static void _registerSignedLocalUpdate(WiFiManager& wm) {
   static mbedtls_sha256_context localShaCtx;
-  static bool localUploadValid = false;
+  static uint8_t localShaHash[32];
+  static bool localHashReady = false;
 
   wm.server->on("/update", HTTP_GET, [&wm]() {
     String html =
@@ -282,7 +285,13 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
 
   wm.server->on("/update", HTTP_POST,
     [&wm]() {
-      if (localUploadValid && Update.end(true) && Update.isFinished()) {
+      String sig = wm.server->arg("sig");
+      sig.trim();
+
+      if (localHashReady && Update.isRunning() &&
+          sig.length() > 0 && sig.length() <= 256 &&
+          _verifyOtaSignature(localShaHash, sig.c_str()) &&
+          Update.end(true) && Update.isFinished()) {
         wm.server->send(200, "text/plain", "Signed OTA update successful! Rebooting...");
         OTA_LOG("[Local OTA] Update successful! Rebooting...");
         OTA_SERIAL_FLUSH();
@@ -293,11 +302,12 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
         wm.server->send(403, "text/plain", "OTA rejected: invalid signature or flash error.");
         OTA_LOG("[Local OTA] Update rejected!");
       }
+      localHashReady = false;
     },
     [&wm]() {
       HTTPUpload& upload = wm.server->upload();
       if (upload.status == UPLOAD_FILE_START) {
-        localUploadValid = false;
+        localHashReady = false;
         OTA_LOGF("[Local OTA] Receiving: %s\n", upload.filename.c_str());
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
           OTA_LOG("[Local OTA] Not enough flash space.");
@@ -316,21 +326,12 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
         }
       } else if (upload.status == UPLOAD_FILE_END) {
         if (Update.isRunning()) {
-          uint8_t hash[32];
-          mbedtls_sha256_finish(&localShaCtx, hash);
-          mbedtls_sha256_free(&localShaCtx);
-
-          String sig = wm.server->arg("sig");
-          sig.trim();
-          if (sig.length() > 0 && sig.length() <= 256 && _verifyOtaSignature(hash, sig.c_str())) {
-            localUploadValid = true;
-          } else {
-            Update.abort();
-          }
-        } else {
-          mbedtls_sha256_free(&localShaCtx);
+          mbedtls_sha256_finish(&localShaCtx, localShaHash);
+          localHashReady = true;
         }
+        mbedtls_sha256_free(&localShaCtx);
       } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        localHashReady = false;
         Update.abort();
         mbedtls_sha256_free(&localShaCtx);
       }
@@ -477,6 +478,12 @@ static void checkAndApplyOTA() {
     OTA_LOGF("[OTA] Update failed: #%d\n", Update.getError());
   }
 }
+
+// Allows the main sketch to trigger an immediate out-of-schedule update check (e.g. via MQTT/button)
+inline void forceOtaCheck() {
+  _lastOtaCheck = millis();
+  checkAndApplyOTA();
+}
 #endif
 
 inline void setupSecureOTA() {
@@ -510,8 +517,7 @@ inline void setupSecureOTA() {
   OTA_LOGF("[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
 
 #ifdef OTA_MANIFEST_URL
-  checkAndApplyOTA();
-  _lastOtaCheck = millis();
+  forceOtaCheck();
 #else
   OTA_LOG("[OTA] OTA_MANIFEST_URL not defined -> remote GitHub OTA disabled.");
 #endif
@@ -532,8 +538,7 @@ inline void loopSecureOTA() {
 
 #ifdef OTA_MANIFEST_URL
   if (millis() - _lastOtaCheck >= OTA_CHECK_INTERVAL_MS) {
-    _lastOtaCheck = millis();
-    checkAndApplyOTA();
+    forceOtaCheck();
   }
 #endif
 }
