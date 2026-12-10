@@ -96,19 +96,8 @@
 // Must be defined in firmware.ino BEFORE #include "SecureOTA.h" (or via
 // compiler flags). Compilation intentionally fails with #error if omitted.
 // =========================================================================
-#ifndef OTA_PUBLIC_KEY_PRIMARY
-  #error "OTA_PUBLIC_KEY_PRIMARY is not defined! Define it in firmware.ino before #include \"SecureOTA.h\"."
-#endif
-
-// Optional backup public key for key rotation (defaults to empty string if omitted).
-// Key rotation procedure:
-//   1. Define OTA_PUBLIC_KEY_BACKUP with the new public key (keep old key in PRIMARY).
-//   2. Publish a transitional release signed with the OLD private key.
-//   3. Once devices update, swap OTA_PRIVATE_KEY in GitHub Secrets to the new private key.
-//   4. In a follow-up release, promote the new key to OTA_PUBLIC_KEY_PRIMARY and remove BACKUP
-//      so the retired key is no longer trusted.
-#ifndef OTA_PUBLIC_KEY_BACKUP
-  #define OTA_PUBLIC_KEY_BACKUP ""
+#ifndef OTA_PUBKEY_SET
+  #error "OTA public key not set! Paste your PEM public key into OTA_PUBLIC_KEY_PRIMARY and #define OTA_PUBKEY_SET before #include \"SecureOTA.h\"."
 #endif
 
 // Optional callback triggered right after Update.begin() succeeds (e.g. to shut off relays/heaters)
