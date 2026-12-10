@@ -25,7 +25,7 @@ jobs:
           arduino-cli config add board_manager.additional_urls "$ESP_URL"
           arduino-cli core update-index
           arduino-cli core install esp32:esp32@3.1.1
-          arduino-cli lib install "WiFiManager" "ArduinoJson"
+          arduino-cli lib install "WiFiManager@2.0.17" "ArduinoJson@7.3.0"
 
       - name: Compile Firmware
         run: |
