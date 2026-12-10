@@ -38,7 +38,18 @@ Define any of these in `firmware.ino` **before** `#include "SecureOTA.h"` to ove
 | `OTA_MAX_MANIFEST_BYTES` | `2048` | Maximum allowed `firmware.json` size in bytes. |
 | `OTA_MANIFEST_URL` | *undefined* | Manifest URL for remote GitHub OTA (auto-injected by GitHub Actions; define in `firmware.ino` for initial USB flashes, or omit to disable remote OTA). |
 
-The following is an example `firmware.ino` in which we use the `onOTAStart` hook.
+## Key rotation
+
+Generate and set an optional backup public key for key rotation `OTA_PUBLIC_KEY_BACKUP` in `firmware/firmware.ino` (defaults to empty string if omitted).
+Key rotation procedure:
+  1. Define OTA_PUBLIC_KEY_BACKUP with the new public key (keep old key in PRIMARY).
+  2. Publish a transitional release signed with the OLD private key.
+  3. Once devices update, swap OTA_PRIVATE_KEY in GitHub Secrets to the new private key.
+  4. In a follow-up release, promote the new key to OTA_PUBLIC_KEY_PRIMARY and remove BACKUP so the retired key is no longer trusted.
+
+## OTA callback
+
+The OTA procedure is synchronous; it yields to the scheduler, but it will block the main app loop while it runs. There is an optional callback hook, e.g., for cleaning up before the upgrade-reboot. The following is an example `firmware.ino` in which we use the `onOTAStart` hook.
 
 ```
 // Optional overrides before #include "SecureOTA.h"
