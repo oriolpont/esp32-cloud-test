@@ -108,23 +108,6 @@ static void (*onOTAStart)() = nullptr;
 
 static unsigned long _lastOtaCheck = 0;
 
-// Extracts the value for "key=" from a newline-delimited key=value manifest
-static String _getManifestValue(const String& payload, const char* key) {
-  String prefix = String(key) + "=";
-  int start = 0;
-  while (start < (int)payload.length()) {
-    int end = payload.indexOf('\n', start);
-    if (end < 0) end = payload.length();
-    String line = payload.substring(start, end);
-    line.trim();
-    if (line.startsWith(prefix)) {
-      return line.substring(prefix.length());
-    }
-    start = end + 1;
-  }
-  return "";
-}
-
 // Strict single-character hex decoder (rejects malformed strings like "1G" that sscanf accepts)
 static int _hexCharToVal(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -391,6 +374,23 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
 #endif
 
 #ifdef OTA_MANIFEST_URL
+// Extracts the value for "key=" from a newline-delimited key=value manifest
+static String _getManifestValue(const String& payload, const char* key) {
+  String prefix = String(key) + "=";
+  int start = 0;
+  while (start < (int)payload.length()) {
+    int end = payload.indexOf('\n', start);
+    if (end < 0) end = payload.length();
+    String line = payload.substring(start, end);
+    line.trim();
+    if (line.startsWith(prefix)) {
+      return line.substring(prefix.length());
+    }
+    start = end + 1;
+  }
+  return "";
+}
+
 static void checkAndApplyOTA() {
   if (WiFi.status() != WL_CONNECTED) return;
 
@@ -419,7 +419,7 @@ static void checkAndApplyOTA() {
   String remoteVersion = _getManifestValue(payload, "version");
   String binUrl        = _getManifestValue(payload, "url");
   String signatureHex  = _getManifestValue(payload, "signature");
-  
+
   if (remoteVersion.length() == 0 || binUrl.length() == 0 || signatureHex.length() == 0) {
     OTA_LOG("[OTA] Missing version, url, or signature in manifest.");
     return;
@@ -431,7 +431,7 @@ static void checkAndApplyOTA() {
     return;
   }
 
-  OTA_LOGF("[OTA] New version v%s found (current v%s)! Downloading...\n", remoteVersion, FW_VERSION);
+  OTA_LOGF("[OTA] New version v%s found (current v%s)! Downloading...\n", remoteVersion.c_str(), FW_VERSION);
 
   WiFiClientSecure binClient;
   HTTPClient binHttp;
