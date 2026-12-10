@@ -9,9 +9,15 @@ A minimal, single-header (`SecureOTA.h`) template for **ESP32-C3** and **ESP32-C
 * **C3 & C6 Ready:** Switch targets in `.github/workflows/build-ota.yml` by toggling the `--fqbn` flag (`esp32c3` / `esp32c6`).
 
 ## Usage
-1. Generate an ECDSA P-256 key pair (`openssl ecparam -name prime256v1 -genkey -noout -out ota_private.pem` & `openssl ec -in ota_private.pem -pubout -out ota_public.pem`).
-2. Add `ota_private.pem` to **Settings > Secrets and variables > Actions** as `OTA_PRIVATE_KEY`, and paste `ota_public.pem` into `SecureOTA.h`.
-3. Publish a GitHub Release tagged `v1.0.0`, or similar, flash the initial `.bin` once over USB (with **USB CDC On Boot** enabled, if you want to see the serial monitor outputs right from the start), and push future updates purely via GitHub Releases.
+1. Generate an ECDSA P-256 key pair:
+   ```bash
+   openssl ecparam -name prime256v1 -genkey -noout -out ota_private.pem
+   openssl ec -in ota_private.pem -pubout -out ota_public.pem
+   ```
+2. Configure your keys:
+   * Add `ota_private.pem` to **Settings > Secrets and variables > Actions** as `OTA_PRIVATE_KEY`.
+   * Paste `ota_public.pem` into `OTA_PUBLIC_KEY_PRIMARY` in `firmware/firmware.ino` and uncomment `#define OTA_PUBKEY_SET` (compilation fails with `#error` until set).
+3. Publish a GitHub Release tagged `v1.0.0`, flash the initial `.bin` once over USB (with **USB CDC On Boot** enabled), and push future updates purely via GitHub Releases.
 
 ## Configuration Macros
 
@@ -19,6 +25,7 @@ Define any of these in `firmware.ino` **before** `#include "SecureOTA.h"` to ove
 
 | Macro | Default | Description |
 | :--- | :--- | :--- |
+| `OTA_PUBKEY_SET` | *undefined* | **Required.** Confirms `OTA_PUBLIC_KEY_PRIMARY` has been populated with a real PEM key; prevents accidental dummy builds. |
 | `DEBUG_SERIAL` | *undefined* | Enables USB Serial logging (`115200` baud). When omitted, all `Serial` calls compile out completely. |
 | `OTA_ENABLE_LOCAL_UPDATE` | *undefined* | Enables an ECDSA-verified `/update` upload page inside the WiFiManager captive portal for offline updates. |
 | `OTA_AP_NAME` | `"ESP32-OTA-Setup"` | SSID of the fallback Wi-Fi provisioning hotspot. |
