@@ -1,10 +1,12 @@
 #pragma once
 
 #include <WiFi.h>
+
 #ifndef DEBUG_SERIAL
 #define WM_NODEBUG  // Strips WiFiManager's internal debug strings at compile time
 #endif
 #include <WiFiManager.h>
+
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <Update.h>
@@ -100,7 +102,7 @@
   #error "OTA public key not set! Paste your PEM public key into OTA_PUBLIC_KEY_PRIMARY and #define OTA_PUBKEY_SET before #include \"SecureOTA.h\"."
 #endif
 
-// Optional callback triggered right after Update.begin() succeeds (e.g. to shut off relays/heaters)
+// Optional callback triggered right after Update.begin() succeeds (e.g. to shut off relays)
 static void (*onOTAStart)() = nullptr;
 
 static unsigned long _lastOtaCheck = 0;
@@ -395,10 +397,7 @@ static void checkAndApplyOTA() {
   binClient.setInsecure();
 
   HTTPClient binHttp;
-  binHttp.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  binHttp.setTimeout(OTA_DOWNLOAD_TIMEOUT_MS);
-
-  if (!binHttp.begin(binClient, binUrl) || binHttp.GET() != 200) {
+  if (_wanHttpsGet(binClient, binHttp, binUrl) != 200) {
     binHttp.end();
     return;
   }
