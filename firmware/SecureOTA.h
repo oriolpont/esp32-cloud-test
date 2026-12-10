@@ -168,13 +168,71 @@ static bool _verifyOtaSignature(const uint8_t* hash, const char* sigHex) {
   return false;
 }
 
-// Restricts download URLs to GitHub hosts so a MITM cannot trigger LAN/SSRF requests
-static bool _isAllowedFirmwareUrl(const char* url) {
-  if (!url) return false;
-  static const char* ghPrefix  = "https://github.com" "/";
-  static const char* cdnPrefix = "https://githubusercontent.com" "/";
-  return (strncmp(url, ghPrefix, strlen(ghPrefix)) == 0 ||
-          strncmp(url, cdnPrefix, strlen(cdnPrefix)) == 0);
+// Returns true ONLY if ip is a routable public WAN IPv4 address (blocks RFC1918, loopback, link-local, CGNAT, multicast)
+static bool _isPublicWanIP(const IPAddress& ip) {
+  uint8_t b0 = ip[0], b1 = ip[1];
+  if (b0 == 0) return false;                              // 0.0.0.0/8 (current network)
+  if (b0 == 10) return false;                             // 10.0.0.0/8 (RFC1918 private)
+  if (b0 == 100 && (b1 >= 64 && b1 <= 127)) return false; // 100.64.0.0/10 (Carrier-grade NAT)
+  if (b0 == 127) return false;                            // 127.0.0.0/8 (loopback)
+  if (b0 == 169 && b1 == 254) return false;               // 169.254.0.0/16 (link-local)
+  if (b0 == 172 && (b1 >= 16 && b1 <= 31)) return false;  // 172.16.0.0/12 (RFC1918 private)
+  if (b0 == 192 && b1 == 168) return false;               // 192.168.0.0/16 (RFC1918 private)
+  if (b0 >= 224) return false;                            // 224.0.0.0/4+ (multicast & reserved)
+  return true;
+}
+
+// Extracts hostname from an https:// URL, resolves DNS, and verifies it points to a public WAN IP
+static bool _isWanUrl(const String& url) {
+  if (!url.startsWith("https://")) return false;
+  int hostStart = 8; // strlen("https://")
+  int slashIdx = url.indexOf('/', hostStart);
+  int colonIdx = url.indexOf(':', hostStart);
+  int hostEnd = url.length();
+  if (slashIdx > 0 && slashIdx < hostEnd) hostEnd = slashIdx;
+  if (colonIdx > 0 && colonIdx < hostEnd) hostEnd = colonIdx;
+
+  String host = url.substring(hostStart, hostEnd);
+  if (host.length() == 0) return false;
+
+  IPAddress resolvedIp;
+  if (!WiFi.hostByName(host.c_str(), resolvedIp)) {
+    OTA_LOGF("[OTA] DNS resolution failed for %s\n", host.c_str());
+    return false;
+  }
+
+  if (!_isPublicWanIP(resolvedIp)) {
+    OTA_LOGF("[OTA] Blocked non-WAN target %s (%s)!\n", host.c_str(), resolvedIp.toString().c_str());
+    return false;
+  }
+  return true;
+}
+
+// Performs an HTTPS GET while manually following up to 4 redirects and verifying every hop resolves to WAN
+static int _wanHttpsGet(WiFiClientSecure& client, HTTPClient& http, const String& initialUrl) {
+  String currentUrl = initialUrl;
+  const char* headerKeys[] = {"Location"};
+  http.collectHeaders(headerKeys, 1);
+  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+  http.setTimeout(OTA_DOWNLOAD_TIMEOUT_MS);
+
+  for (int hop = 0; hop < 5; hop++) {
+    if (!_isWanUrl(currentUrl)) return -1;
+    if (!http.begin(client, currentUrl)) return -1;
+
+    int code = http.GET();
+    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+      String nextUrl = http.header("Location");
+      http.end();
+      if (nextUrl.length() == 0) return -1;
+      currentUrl = nextUrl;
+      continue;
+    }
+    return code; // Caller handles 200 (and calls http.end() when finished reading stream)
+  }
+
+  OTA_LOG("[OTA] Too many redirects.");
+  return -1;
 }
 
 // Polls the BOOT button during normal runtime; holding for 3s wipes saved Wi-Fi and opens setup AP.
@@ -293,13 +351,9 @@ static void checkAndApplyOTA() {
   client.setInsecure();  // Transport encryption only; authenticity is enforced via ECDSA below
 
   HTTPClient http;
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);  // GitHub redirects releases to https://githubusercontent.com
-  http.setTimeout(OTA_DOWNLOAD_TIMEOUT_MS);
-
   OTA_LOG("[OTA] Checking GitHub for updates...");
-  if (!http.begin(client, OTA_MANIFEST_URL)) return;
 
-  if (http.GET() != 200) {
+  if (_wanHttpsGet(client, http, OTA_MANIFEST_URL) != 200) {
     http.end();
     return;
   }
@@ -326,11 +380,6 @@ static void checkAndApplyOTA() {
 
   if (!remoteVersion || !binUrl || !signatureHex) {
     OTA_LOG("[OTA] Missing version, url, or signature in manifest.");
-    return;
-  }
-
-  if (!_isAllowedFirmwareUrl(binUrl)) {
-    OTA_LOG("[OTA] Untrusted download host in manifest, aborting.");
     return;
   }
 
