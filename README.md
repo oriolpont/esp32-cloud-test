@@ -61,11 +61,6 @@ The OTA procedure is synchronous; it yields to the scheduler, but it will block 
 #define RELAY_PIN 4
 #define STATUS_LED 8
 
-void prepareForOTA() {
-  digitalWrite(RELAY_PIN, LOW);   // Turn off heater/motor so it isn't stuck ON during reboot
-  digitalWrite(STATUS_LED, LOW);  // Turn on LED solid to indicate firmware flash in progress
-}
-
 void setup() {
   pinMode(RELAY_PIN, OUTPUT);
   digitalWrite(RELAY_PIN, LOW);
