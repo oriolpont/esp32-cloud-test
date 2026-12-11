@@ -19,6 +19,7 @@
   // Mozilla Root CA bundle symbols already compiled inside the esp32:esp32 Arduino core
   extern const uint8_t rootca_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
   extern const uint8_t rootca_crt_bundle_end[]   asm("_binary_x509_crt_bundle_end");
+  static volatile bool _ntpSynced = false;
 #endif
 
 // Injected automatically by GitHub Actions (-DFW_VERSION="1.0.6"); fallback for local USB tests
@@ -279,21 +280,13 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
 #endif
 
 #ifdef OTA_MANIFEST_URL
-// Configures TLS either with full Mozilla Root CA bundle + NTP time sync (OTA_VERIFY_TLS)
+// Configures TLS either with full Mozilla Root CA bundle (once SNTP syncs UTC time)
 // or transport-only encryption (default, relies on ECDSA signature + WAN IP check).
 static bool _configureTlsClient(WiFiClientSecure& client) {
 #ifdef OTA_VERIFY_TLS
-  if (time(nullptr) < 1700000000) {
-    OTA_LOG("[OTA] Syncing NTP time for TLS certificate validation...");
-    configTime(0, 0, "pool.ntp.org", "time.nist.gov");
-    unsigned long start = millis();
-    while (time(nullptr) < 1700000000 && millis() - start < 10000) {
-      delay(100);
-    }
-    if (time(nullptr) < 1700000000) {
-      OTA_LOG("[OTA] NTP sync failed -> aborting strict TLS connection.");
-      return false;
-    }
+  if (!_ntpSynced && time(nullptr) < 1700000000) {
+    OTA_LOG("[OTA] Waiting for NTP time sync before TLS check...");
+    return false;
   }
   client.setCACertBundle(rootca_crt_bundle_start, rootca_crt_bundle_end - rootca_crt_bundle_start);
   return true;
@@ -368,12 +361,10 @@ static int _wanGet(WiFiClientSecure& client, HTTPClient& http, const String& ini
 #ifdef DEBUG_SERIAL
       char errBuf[128];
       int tlsErr = client.lastError(errBuf, sizeof(errBuf));
-      OTA_LOGF("[OTA] TLS/HTTP error on %s -> HTTP=%d, mbedTLS=-0x%04x (%s)\n",
-               currentUrl.c_str(), code, -tlsErr, errBuf);
+      Serial.printf("[OTA] TLS/HTTP error on %s -> HTTP=%d, mbedTLS=-0x%04x (%s)\n",
+                    currentUrl.c_str(), code, -tlsErr, errBuf);
 #endif
-    }
-
-    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+    } else if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
       String nextUrl = http.header("Location");
       http.end();
       if (nextUrl.length() == 0) return -1;
@@ -577,10 +568,18 @@ inline void setupSecureOTA() {
     }
   }
 
-  OTA_LOGF("[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
-
 #ifdef OTA_MANIFEST_URL
-  forceOtaCheck();
+  #ifdef OTA_VERIFY_TLS
+    // Triggered asynchronously by LwIP SNTP the instant UTC time is acquired
+    sntp_set_time_sync_notification_cb([](struct timeval* tv) {
+      _ntpSynced = true;
+    });
+    configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+    // Schedule an immediate OTA check in loopSecureOTA() as soon as _ntpSynced flips true
+    _lastOtaCheck = millis() - OTA_CHECK_INTERVAL_MS;
+  #else
+    forceOtaCheck();
+  #endif
 #else
   OTA_LOG("[OTA] OTA_MANIFEST_URL not defined -> remote GitHub OTA disabled.");
 #endif
@@ -600,6 +599,9 @@ inline void loopSecureOTA() {
   }
 
 #ifdef OTA_MANIFEST_URL
+  #ifdef OTA_VERIFY_TLS
+    if (!_ntpSynced && time(nullptr) < 1700000000) return;
+  #endif
   if (millis() - _lastOtaCheck >= OTA_CHECK_INTERVAL_MS) {
     forceOtaCheck();
   }
