@@ -359,14 +359,23 @@ static int _wanGet(WiFiClientSecure& client, HTTPClient& http, const String& ini
   http.setUserAgent("ESP32-SecureOTA/" FW_VERSION);
 
   for (int hop = 0; hop < 5; hop++) {
-    if (!_isWanUrl(currentUrl)) return -1;
-    if (!http.begin(client, currentUrl)) return -1;
+    if (!_isWanUrl(currentUrl)) {
+      OTA_LOGF("url not WAN: %s\n", currentUrl.c_str());
+      return -1;
+    }
+    if (!http.begin(client, currentUrl)) {
+      OTA_LOGF("Client won't begin: %s\n", currentUrl.c_str());
+      return -1;
+    }
 
     int code = http.GET();
     if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
       String nextUrl = http.header("Location");
       http.end();
-      if (nextUrl.length() == 0) return -1;
+      if (nextUrl.length() == 0) {
+        OTA_LOGF("Hop fail, nothing to hop to\n");
+        return -1;
+      }
       currentUrl = nextUrl;
       continue;
     }
