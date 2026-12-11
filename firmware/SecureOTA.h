@@ -281,8 +281,8 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
 #ifdef OTA_MANIFEST_URL
 // Configures TLS either with full Mozilla Root CA bundle + NTP time sync (OTA_VERIFY_TLS)
 // or transport-only encryption (default, relies on ECDSA signature + WAN IP check).
-static bool _configureTlsClient(WiFiClientSecure& client, const bool isSecure) {
-if (isSecure) {
+static bool _configureTlsClient(WiFiClientSecure& client) {
+#ifdef OTA_VERIFY_TLS
   if (time(nullptr) < 1700000000) {
     OTA_LOG("[OTA] Syncing NTP time for TLS certificate validation...");
     configTime(0, 0, "pool.ntp.org", "time.nist.gov");
@@ -297,10 +297,10 @@ if (isSecure) {
   }
   client.setCACertBundle(rootca_crt_bundle_start, rootca_crt_bundle_end - rootca_crt_bundle_start);
   return true;
-} else {
+#else
   client.setInsecure();
   return true;
-}
+#endif
 }
 
 // Returns true ONLY if ip is a routable public WAN IPv4 address (blocks IPv6, RFC1918, loopback, link-local, CGNAT, multicast)
@@ -345,56 +345,41 @@ static bool _isWanUrl(const String& url) {
 }
 
 // Performs an HTTPS GET while manually following up to 4 redirects and verifying every hop resolves to WAN
-static int _wanGet(WiFiClientSecure& client, HTTPClient& http, const String& initialUrl, const bool isSecure) {
-  if (!_configureTlsClient(client, isSecure)) {
-    OTA_LOGF("Failed to configure client\n");
-    return -1;
-  }
-
+static int _wanGet(WiFiClientSecure& client, HTTPClient& http, const String& initialUrl) {
   String currentUrl = initialUrl;
   const char* headerKeys[] = {"Location"};
-  http.collectHeaders(headerKeys, 1);
-  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
-  http.setTimeout(OTA_DOWNLOAD_TIMEOUT_MS);
-  http.setUserAgent("ESP32-SecureOTA/" FW_VERSION);
 
   for (int hop = 0; hop < 5; hop++) {
-    if (!_isWanUrl(currentUrl)) {
-      OTA_LOGF("url not WAN: %s\n", currentUrl.c_str());
-      return -1;
-    }
+    if (!_isWanUrl(currentUrl)) return -1;
 
-    client = WiFiClientSecure();  // Reset SSL context cleanly between redirect hops
-    _configureTlsClient(client, isSecure);
+    // Reset SSL context cleanly between redirect hops so CA bundle state is preserved
+    client = WiFiClientSecure();
+    if (!_configureTlsClient(client)) return -1;
+
     http.collectHeaders(headerKeys, 1);
     http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
     http.setTimeout(OTA_DOWNLOAD_TIMEOUT_MS);
     http.setUserAgent("ESP32-SecureOTA/" FW_VERSION);
-    
-    if (!http.begin(client, currentUrl)) {
-      OTA_LOGF("Client won't begin: %s\n", currentUrl.c_str());
-      return -1;
-    }
+
+    if (!http.begin(client, currentUrl)) return -1;
 
     int code = http.GET();
-    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
-      String nextUrl = http.header("Location");
-      http.end();
-      if (nextUrl.length() == 0) {
-        OTA_LOGF("Hop fail, nothing to hop to\n");
-        return -1;
-      }
-      currentUrl = nextUrl;
-      continue;
-    }
-
     if (code < 0) {
+#ifdef DEBUG_SERIAL
       char errBuf[128];
       int tlsErr = client.lastError(errBuf, sizeof(errBuf));
       OTA_LOGF("[OTA] TLS/HTTP error on %s -> HTTP=%d, mbedTLS=-0x%04x (%s)\n",
                currentUrl.c_str(), code, -tlsErr, errBuf);
+#endif
     }
-    
+
+    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+      String nextUrl = http.header("Location");
+      http.end();
+      if (nextUrl.length() == 0) return -1;
+      currentUrl = nextUrl;
+      continue;
+    }
     return code; // Caller handles 200 (and calls http.end() when finished reading stream)
   }
 
@@ -426,15 +411,11 @@ static void checkAndApplyOTA() {
   HTTPClient http;
   OTA_LOG("[OTA] Checking GitHub for updates...");
 
-  int status = _wanGet(client, http, OTA_MANIFEST_URL, true);
+  int status = _wanGet(client, http, OTA_MANIFEST_URL);
   if (status != 200) {
     OTA_LOGF("[OTA] Manifest check failed (code %d: %s)\n", status, http.errorToString(status).c_str());
     http.end();
-
-    if (status == -1) {
-      _wanGet(client, http, OTA_MANIFEST_URL, false);
-    }
-    else return;
+    return;
   }
 
   // Require a valid Content-Length within bounds so chunked/huge responses cannot exhaust RAM
@@ -469,7 +450,7 @@ static void checkAndApplyOTA() {
 
   WiFiClientSecure binClient;
   HTTPClient binHttp;
-  int binStatus = _wanGet(binClient, binHttp, binUrl, false);
+  int binStatus = _wanGet(binClient, binHttp, binUrl);
   if (binStatus != 200) {
     OTA_LOGF("[OTA] Binary download failed (code %d: %s)\n", binStatus, binHttp.errorToString(binStatus).c_str());
     binHttp.end();
@@ -573,24 +554,27 @@ inline void setupSecureOTA() {
   pinMode(OTA_RESET_PIN, INPUT_PULLUP);
 #endif
 
-  WiFiManager wm;
+  // Scope WiFiManager so its WebServer/DNSServer buffers are freed before TLS handshakes
+  {
+    WiFiManager wm;
 
 #ifndef OTA_DISABLE_LOCAL_UPDATE
-  std::vector<const char*> menu = {"wifi", "info", "update", "exit"};
-  wm.setMenu(menu);
-  wm.setWebServerCallback([&wm]() { _registerSignedLocalUpdate(wm); });
+    std::vector<const char*> menu = {"wifi", "info", "update", "exit"};
+    wm.setMenu(menu);
+    wm.setWebServerCallback([&wm]() { _registerSignedLocalUpdate(wm); });
 #else
-  // Strip WiFiManager's built-in unsigned /update endpoint from the captive portal
-  std::vector<const char*> menu = {"wifi", "info", "exit"};
-  wm.setMenu(menu);
+    // Strip WiFiManager's built-in unsigned /update endpoint from the captive portal
+    std::vector<const char*> menu = {"wifi", "info", "exit"};
+    wm.setMenu(menu);
 #endif
 
-  wm.setConfigPortalTimeout(OTA_PORTAL_TIMEOUT_S);
+    wm.setConfigPortalTimeout(OTA_PORTAL_TIMEOUT_S);
 
-  if (!wm.autoConnect(OTA_AP_NAME, OTA_AP_PASSWORD)) {
-    OTA_LOG("[WiFi] Portal timeout -> rebooting to retry saved Wi-Fi...");
-    OTA_SERIAL_FLUSH();
-    ESP.restart();
+    if (!wm.autoConnect(OTA_AP_NAME, OTA_AP_PASSWORD)) {
+      OTA_LOG("[WiFi] Portal timeout -> rebooting to retry saved Wi-Fi...");
+      OTA_SERIAL_FLUSH();
+      ESP.restart();
+    }
   }
 
   OTA_LOGF("[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
