@@ -27,7 +27,7 @@ Define any of these in `firmware.ino` **before** `#include "SecureOTA.h"` to ove
 | :--- | :--- | :--- |
 | `OTA_PUBKEY_SET` | *undefined* | **Required.** Confirms `OTA_PUBLIC_KEY_PRIMARY` has been populated with a real PEM key; prevents accidental dummy builds. |
 | `DEBUG_SERIAL` | *undefined* | Enables USB Serial logging (`115200` baud). When omitted, all `Serial` calls compile out completely. |
-| `OTA_ENABLE_LOCAL_UPDATE` | *undefined* | Enables an ECDSA-verified `/update` upload page inside the WiFiManager captive portal for offline updates. |
+| `OTA_DISABLE_LOCAL_UPDATE` | *undefined* | Does not enable an ECDSA-verified `/update` upload page inside the WiFiManager captive portal for offline updates. WifiManager's own unverified `/update` is always disabled either way. |
 | `OTA_AP_NAME` | `"ESP32-OTA-Setup"` | SSID of the fallback Wi-Fi provisioning hotspot. |
 | `OTA_AP_PASSWORD` | `nullptr` | Optional WPA2 password (8+ chars) for the setup hotspot (`nullptr` = open AP). |
 | `OTA_RESET_PIN` | `9` | GPIO pin for the 3-second Wi-Fi wipe button (`GPIO 9` = `BOOT` on C3/C6 dev boards; `-1` to disable). |
@@ -55,7 +55,6 @@ The OTA procedure is synchronous; it yields to the scheduler, but it will block 
 ```
 // Optional overrides before #include "SecureOTA.h"
 // #define DEBUG_SERIAL
-// #define OTA_ENABLE_LOCAL_UPDATE
 
 #include "SecureOTA.h"
 
