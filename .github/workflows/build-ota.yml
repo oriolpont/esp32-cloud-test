@@ -35,11 +35,11 @@ jobs:
           REPO=${{ github.repository }}
           MANIFEST_URL="https://github.com/$REPO/releases/latest/download/firmware.txt"
 
-          # Use this line for ESP32-C3:
-          FQBN="esp32:esp32:esp32c3:CDCOnBoot=cdc"
+          # ESP32-C3 with 1.9 MB OTA slots:
+          FQBN="esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=min_spiffs"
 
-          # Uncomment the line below instead for ESP32-C6:
-          # FQBN="esp32:esp32:esp32c6:CDCOnBoot=cdc"
+          # ESP32-C6 with 1.9 MB OTA slots:
+          # FQBN="esp32:esp32:esp32c6:CDCOnBoot=cdc,PartitionScheme=min_spiffs"
 
           EXTRA_FLAGS="-DFW_VERSION=\"$VERSION\" -DOTA_MANIFEST_URL=\"$MANIFEST_URL\""
           if [ -n "$OTA_AP_PASSWORD" ]; then
