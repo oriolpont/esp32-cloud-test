@@ -28,6 +28,8 @@ jobs:
           arduino-cli lib install "WiFiManager@2.0.17"
 
       - name: Compile Firmware
+        env:
+          OTA_AP_PASSWORD: ${{ secrets.OTA_AP_PASSWORD }}
         run: |
           VERSION=${GITHUB_REF_NAME#v}
           REPO=${{ github.repository }}
@@ -39,8 +41,13 @@ jobs:
           # Uncomment the line below instead for ESP32-C6:
           # FQBN="esp32:esp32:esp32c6:CDCOnBoot=cdc"
 
+          EXTRA_FLAGS="-DFW_VERSION=\"$VERSION\" -DOTA_MANIFEST_URL=\"$MANIFEST_URL\""
+          if [ -n "$OTA_AP_PASSWORD" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS -DOTA_AP_PASSWORD=\"$OTA_AP_PASSWORD\""
+          fi
+
           arduino-cli compile --fqbn "$FQBN" \
-            --build-property "compiler.cpp.extra_flags=-DFW_VERSION=\"$VERSION\" -DOTA_MANIFEST_URL=\"$MANIFEST_URL\"" \
+            --build-property "compiler.cpp.extra_flags=$EXTRA_FLAGS" \
             --output-dir build firmware
 
       - name: Sign Firmware & Generate Manifest
