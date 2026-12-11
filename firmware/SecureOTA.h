@@ -49,17 +49,17 @@
 // =========================================================================
 // OVERRIDABLE CONFIG MACROS (define in firmware.ino BEFORE #include)
 // =========================================================================
-// #define DEBUG_SERIAL             // Enable USB Serial logging (zero overhead when omitted)
-// #define OTA_ENABLE_LOCAL_UPDATE  // Enable ECDSA-verified /update page in AP portal
-// #define OTA_VERIFY_TLS           // Enable NTP clock sync + Mozilla Root CA TLS verification (~60 KB flash)
-// #define OTA_MANIFEST_URL "..."   // Auto-injected by GitHub Actions; define manually for initial USB flash
+// #define DEBUG_SERIAL              // Enable USB Serial logging (zero overhead when omitted)
+// #define OTA_DISABLE_LOCAL_UPDATE  // Disable ECDSA-verified /update page in AP portal
+// #define OTA_VERIFY_TLS            // Enable NTP clock sync + Mozilla Root CA TLS verification (~60 KB flash)
+// #define OTA_MANIFEST_URL "..."    // Auto-injected by GitHub Actions; define manually for initial USB flash
 
 #ifndef OTA_AP_NAME
 #define OTA_AP_NAME "ESP32-OTA-Setup"
 #endif
 
 #ifndef OTA_AP_PASSWORD
-#define OTA_AP_PASSWORD nullptr  // Set to an 8+ char string (e.g. "12345678") for WPA2 AP protection
+#define OTA_AP_PASSWORD nullptr  // Auto-injected if OTA_AP_PASSWORD GitHub Secret is set (8+ chars), else open AP
 #endif
 
 #ifndef OTA_RESET_PIN
@@ -116,9 +116,9 @@ static int _hexCharToVal(char c) {
   return -1;
 }
 
-static int _hexStringToBytes(const char* hex, uint8_t* bytes, size_t maxLen) {
-  if (!hex) return -1;
-  size_t len = strlen(hex);
+// Accepts const String& by reference (pointer-sized, zero copy) and indexes hex[i] natively
+static int _hexStringToBytes(const String& hex, uint8_t* bytes, size_t maxLen) {
+  size_t len = hex.length();
   if (len == 0 || (len % 2) != 0 || (len / 2) > maxLen) return -1;
 
   for (size_t i = 0; i < len / 2; i++) {
@@ -149,7 +149,7 @@ static bool _verifyWithSingleKey(const char* pubKeyPem, const uint8_t* hash, con
   return (ret == 0);
 }
 
-static bool _verifyOtaSignature(const uint8_t* hash, const char* sigHex) {
+static bool _verifyOtaSignature(const uint8_t* hash, const String& sigHex) {
   uint8_t sigBytes[128];
   int sigLen = _hexStringToBytes(sigHex, sigBytes, sizeof(sigBytes));
   if (sigLen <= 0) {
@@ -171,6 +171,114 @@ static bool _verifyOtaSignature(const uint8_t* hash, const char* sigHex) {
   return false;
 }
 
+// Polls the BOOT button during normal runtime; holding for 3s wipes saved Wi-Fi and opens setup AP.
+// Note: Do not hold GPIO 9 before power-on, as that traps the chip in the ROM bootloader.
+static void _checkResetButton() {
+#if OTA_RESET_PIN >= 0
+  static bool isPressing = false;
+  static unsigned long pressStart = 0;
+
+  if (digitalRead(OTA_RESET_PIN) == LOW) {
+    if (!isPressing) {
+      isPressing = true;
+      pressStart = millis();
+    } else if (millis() - pressStart >= 3000) {
+      OTA_LOG("[WiFi] Reset button held for 3s -> wiping Wi-Fi & rebooting...");
+      WiFiManager wm;
+      wm.resetSettings();  // Synchronous NVS write; safe to reboot immediately after
+      OTA_SERIAL_FLUSH();
+      ESP.restart();
+    }
+  } else {
+    isPressing = false;
+  }
+#endif
+}
+
+#ifndef OTA_DISABLE_LOCAL_UPDATE
+// Replaces WiFiManager's built-in unsigned /update endpoint with an ECDSA-verified uploader.
+// Signature verification runs in the HTTP_POST completion handler after the entire multipart
+// request has been parsed, avoiding any form-field ordering ambiguity across browsers.
+static void _registerSignedLocalUpdate(WiFiManager& wm) {
+  static mbedtls_sha256_context localShaCtx;
+  static uint8_t localShaHash[32];
+  static bool localHashReady = false;
+
+  wm.server->on("/update", HTTP_GET, [&wm]() {
+    String html =
+      "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+      "<title>Signed OTA Update</title></head><body style='font-family:sans-serif;max-width:420px;margin:2em auto'>"
+      "<h2>Signed Firmware Update</h2>"
+      "<p style='font-size:0.9em;color:#555'>Note: Captive portal browsers on phones often block file uploads. "
+      "If the file picker does not open, visit <b>http://" + WiFi.softAPIP().toString() + "/update</b> in a regular browser.</p>"
+      "<form method='POST' action='/update' enctype='multipart/form-data'>"
+      "<p><label>ECDSA Signature (hex from firmware.txt):<br>"
+      "<input type='text' name='sig' maxlength='256' required style='width:100%;padding:6px'></label></p>"
+      "<p><label>Firmware Binary (.bin):<br>"
+      "<input type='file' name='firmware' accept='.bin' required></label></p>"
+      "<p><button type='submit' style='padding:8px 16px'>Verify &amp; Flash</button></p>"
+      "</form></body></html>";
+    wm.server->send(200, "text/html", html);
+  });
+
+  wm.server->on("/update", HTTP_POST,
+    [&wm]() {
+      String sig = wm.server->arg("sig");
+      sig.trim();
+
+      if (localHashReady && Update.isRunning() &&
+          sig.length() > 0 && sig.length() <= 256 &&
+          _verifyOtaSignature(localShaHash, sig) &&
+          Update.end(true) && Update.isFinished()) {
+        wm.server->send(200, "text/plain", "Signed OTA update successful! Rebooting...");
+        OTA_LOG("[Local OTA] Update successful! Rebooting...");
+        OTA_SERIAL_FLUSH();
+        delay(500);  // Brief pause so HTTP 200 response reaches the browser before Wi-Fi drops
+        ESP.restart();
+      } else {
+        Update.abort();
+        wm.server->send(403, "text/plain", "OTA rejected: invalid signature or flash error.");
+        OTA_LOG("[Local OTA] Update rejected!");
+      }
+      localHashReady = false;
+    },
+    [&wm]() {
+      HTTPUpload& upload = wm.server->upload();
+      if (upload.status == UPLOAD_FILE_START) {
+        localHashReady = false;
+        OTA_LOGF("[Local OTA] Receiving: %s\n", upload.filename.c_str());
+        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+          OTA_LOG("[Local OTA] Not enough flash space.");
+          return;
+        }
+        if (onOTAStart) onOTAStart();
+        mbedtls_sha256_init(&localShaCtx);
+        mbedtls_sha256_starts(&localShaCtx, 0);
+      } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (Update.isRunning()) {
+          mbedtls_sha256_update(&localShaCtx, upload.buf, upload.currentSize);
+          if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+            OTA_LOG("[Local OTA] Flash write error.");
+            Update.abort();
+          }
+        }
+      } else if (upload.status == UPLOAD_FILE_END) {
+        if (Update.isRunning()) {
+          mbedtls_sha256_finish(&localShaCtx, localShaHash);
+          localHashReady = true;
+        }
+        mbedtls_sha256_free(&localShaCtx);
+      } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        localHashReady = false;
+        Update.abort();
+        mbedtls_sha256_free(&localShaCtx);
+      }
+    }
+  );
+}
+#endif
+
+#ifdef OTA_MANIFEST_URL
 // Configures TLS either with full Mozilla Root CA bundle + NTP time sync (OTA_VERIFY_TLS)
 // or transport-only encryption (default, relies on ECDSA signature + WAN IP check).
 static bool _configureTlsClient(WiFiClientSecure& client) {
@@ -266,114 +374,6 @@ static int _wanHttpsGet(WiFiClientSecure& client, HTTPClient& http, const String
   return -1;
 }
 
-// Polls the BOOT button during normal runtime; holding for 3s wipes saved Wi-Fi and opens setup AP.
-// Note: Do not hold GPIO 9 before power-on, as that traps the chip in the ROM bootloader.
-static void _checkResetButton() {
-#if OTA_RESET_PIN >= 0
-  static bool isPressing = false;
-  static unsigned long pressStart = 0;
-
-  if (digitalRead(OTA_RESET_PIN) == LOW) {
-    if (!isPressing) {
-      isPressing = true;
-      pressStart = millis();
-    } else if (millis() - pressStart >= 3000) {
-      OTA_LOG("[WiFi] Reset button held for 3s -> wiping Wi-Fi & rebooting...");
-      WiFiManager wm;
-      wm.resetSettings();  // Synchronous NVS write; safe to reboot immediately after
-      OTA_SERIAL_FLUSH();
-      ESP.restart();
-    }
-  } else {
-    isPressing = false;
-  }
-#endif
-}
-
-#ifdef OTA_ENABLE_LOCAL_UPDATE
-// Replaces WiFiManager's built-in unsigned /update endpoint with an ECDSA-verified uploader.
-// Signature verification runs in the HTTP_POST completion handler after the entire multipart
-// request has been parsed, avoiding any form-field ordering ambiguity across browsers.
-static void _registerSignedLocalUpdate(WiFiManager& wm) {
-  static mbedtls_sha256_context localShaCtx;
-  static uint8_t localShaHash[32];
-  static bool localHashReady = false;
-
-  wm.server->on("/update", HTTP_GET, [&wm]() {
-    String html =
-      "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-      "<title>Signed OTA Update</title></head><body style='font-family:sans-serif;max-width:420px;margin:2em auto'>"
-      "<h2>Signed Firmware Update</h2>"
-      "<p style='font-size:0.9em;color:#555'>Note: Captive portal browsers on phones often block file uploads. "
-      "If the file picker does not open, visit <b>http://" + WiFi.softAPIP().toString() + "/update</b> in a regular browser.</p>"
-      "<form method='POST' action='/update' enctype='multipart/form-data'>"
-      "<p><label>ECDSA Signature (hex from firmware.txt):<br>"
-      "<input type='text' name='sig' maxlength='256' required style='width:100%;padding:6px'></label></p>"
-      "<p><label>Firmware Binary (.bin):<br>"
-      "<input type='file' name='firmware' accept='.bin' required></label></p>"
-      "<p><button type='submit' style='padding:8px 16px'>Verify &amp; Flash</button></p>"
-      "</form></body></html>";
-    wm.server->send(200, "text/html", html);
-  });
-
-  wm.server->on("/update", HTTP_POST,
-    [&wm]() {
-      String sig = wm.server->arg("sig");
-      sig.trim();
-
-      if (localHashReady && Update.isRunning() &&
-          sig.length() > 0 && sig.length() <= 256 &&
-          _verifyOtaSignature(localShaHash, sig.c_str()) &&
-          Update.end(true) && Update.isFinished()) {
-        wm.server->send(200, "text/plain", "Signed OTA update successful! Rebooting...");
-        OTA_LOG("[Local OTA] Update successful! Rebooting...");
-        OTA_SERIAL_FLUSH();
-        delay(500);  // Brief pause so HTTP 200 response reaches the browser before Wi-Fi drops
-        ESP.restart();
-      } else {
-        Update.abort();
-        wm.server->send(403, "text/plain", "OTA rejected: invalid signature or flash error.");
-        OTA_LOG("[Local OTA] Update rejected!");
-      }
-      localHashReady = false;
-    },
-    [&wm]() {
-      HTTPUpload& upload = wm.server->upload();
-      if (upload.status == UPLOAD_FILE_START) {
-        localHashReady = false;
-        OTA_LOGF("[Local OTA] Receiving: %s\n", upload.filename.c_str());
-        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
-          OTA_LOG("[Local OTA] Not enough flash space.");
-          return;
-        }
-        if (onOTAStart) onOTAStart();
-        mbedtls_sha256_init(&localShaCtx);
-        mbedtls_sha256_starts(&localShaCtx, 0);
-      } else if (upload.status == UPLOAD_FILE_WRITE) {
-        if (Update.isRunning()) {
-          mbedtls_sha256_update(&localShaCtx, upload.buf, upload.currentSize);
-          if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
-            OTA_LOG("[Local OTA] Flash write error.");
-            Update.abort();
-          }
-        }
-      } else if (upload.status == UPLOAD_FILE_END) {
-        if (Update.isRunning()) {
-          mbedtls_sha256_finish(&localShaCtx, localShaHash);
-          localHashReady = true;
-        }
-        mbedtls_sha256_free(&localShaCtx);
-      } else if (upload.status == UPLOAD_FILE_ABORTED) {
-        localHashReady = false;
-        Update.abort();
-        mbedtls_sha256_free(&localShaCtx);
-      }
-    }
-  );
-}
-#endif
-
-#ifdef OTA_MANIFEST_URL
 // Extracts the value for "key=" from a newline-delimited key=value manifest
 static String _getManifestValue(const String& payload, const char* key) {
   String prefix = String(key) + "=";
@@ -507,7 +507,7 @@ static void checkAndApplyOTA() {
   }
 
   // Verify ECDSA signature BEFORE calling Update.end() so unverified code is never activated
-  if (!_verifyOtaSignature(hash, signatureHex.c_str())) {
+  if (!_verifyOtaSignature(hash, signatureHex)) {
     OTA_LOG("[OTA] Untrusted firmware rejected! Aborting.");
     Update.abort();
     return;
@@ -539,7 +539,7 @@ inline void setupSecureOTA() {
 
   WiFiManager wm;
 
-#ifdef OTA_ENABLE_LOCAL_UPDATE
+#ifndef OTA_DISABLE_LOCAL_UPDATE
   std::vector<const char*> menu = {"wifi", "info", "update", "exit"};
   wm.setMenu(menu);
   wm.setWebServerCallback([&wm]() { _registerSignedLocalUpdate(wm); });
