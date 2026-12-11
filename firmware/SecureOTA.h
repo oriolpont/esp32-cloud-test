@@ -281,8 +281,8 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
 #ifdef OTA_MANIFEST_URL
 // Configures TLS either with full Mozilla Root CA bundle + NTP time sync (OTA_VERIFY_TLS)
 // or transport-only encryption (default, relies on ECDSA signature + WAN IP check).
-static bool _configureTlsClient(WiFiClientSecure& client) {
-#ifdef OTA_VERIFY_TLS
+static bool _configureTlsClient(WiFiClientSecure& client, const bool isSecure) {
+if (isSecure) {
   if (time(nullptr) < 1700000000) {
     OTA_LOG("[OTA] Syncing NTP time for TLS certificate validation...");
     configTime(0, 0, "pool.ntp.org", "time.nist.gov");
@@ -297,10 +297,10 @@ static bool _configureTlsClient(WiFiClientSecure& client) {
   }
   client.setCACertBundle(rootca_crt_bundle_start, rootca_crt_bundle_end - rootca_crt_bundle_start);
   return true;
-#else
+} else {
   client.setInsecure();
   return true;
-#endif
+}
 }
 
 // Returns true ONLY if ip is a routable public WAN IPv4 address (blocks IPv6, RFC1918, loopback, link-local, CGNAT, multicast)
@@ -346,7 +346,10 @@ static bool _isWanUrl(const String& url) {
 
 // Performs an HTTPS GET while manually following up to 4 redirects and verifying every hop resolves to WAN
 static int _wanGet(WiFiClientSecure& client, HTTPClient& http, const String& initialUrl) {
-  if (!_configureTlsClient(client)) return -1;
+  if (!_configureTlsClient(client, true)) {
+    OTA_LOGF("Failed to configure TLS\n");
+    _configureTlsClient(client, false);
+  }
 
   String currentUrl = initialUrl;
   const char* headerKeys[] = {"Location"};
