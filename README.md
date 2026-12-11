@@ -17,7 +17,7 @@ A minimal, single-header (`SecureOTA.h`) template for **ESP32-C3** and **ESP32-C
 2. Configure your keys:
    * Add `ota_private.pem` to **Settings > Secrets and variables > Actions** as `OTA_PRIVATE_KEY`.
    * Paste `ota_public.pem` into `OTA_PUBLIC_KEY_PRIMARY` in `firmware/firmware.ino` and uncomment `#define OTA_PUBKEY_SET` (compilation fails with `#error` until set).
-3. Publish a GitHub Release tagged `v1.0.0`, flash the initial `.bin` once over USB (with **USB CDC On Boot** enabled), and push future updates purely via GitHub Releases.
+3. Publish a GitHub Release tagged `v1.0.0`, flash the initial `.bin` once over USB (with **USB CDC On Boot: Enabled** and **Partition Scheme: Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)**), and push future updates purely via GitHub Releases.
 
 ## Configuration Macros
 
