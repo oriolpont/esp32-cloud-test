@@ -345,7 +345,7 @@ static bool _isWanUrl(const String& url) {
 }
 
 // Performs an HTTPS GET while manually following up to 4 redirects and verifying every hop resolves to WAN
-static int _wanHttpsGet(WiFiClientSecure& client, HTTPClient& http, const String& initialUrl) {
+static int _wanGet(WiFiClientSecure& client, HTTPClient& http, const String& initialUrl) {
   if (!_configureTlsClient(client)) return -1;
 
   String currentUrl = initialUrl;
@@ -398,7 +398,9 @@ static void checkAndApplyOTA() {
   HTTPClient http;
   OTA_LOG("[OTA] Checking GitHub for updates...");
 
-  if (_wanHttpsGet(client, http, OTA_MANIFEST_URL) != 200) {
+  int status = _wanGet(client, http, OTA_MANIFEST_URL);
+  if (status != 200) {
+    OTA_LOGF("[OTA] Manifest check failed (code %d: %s)\n", status, http.errorToString(status).c_str());
     http.end();
     return;
   }
@@ -435,7 +437,9 @@ static void checkAndApplyOTA() {
 
   WiFiClientSecure binClient;
   HTTPClient binHttp;
-  if (_wanHttpsGet(binClient, binHttp, binUrl) != 200) {
+  int binStatus = _wanGet(binClient, binHttp, binUrl);
+  if (binStatus != 200) {
+    OTA_LOGF("[OTA] Binary download failed (code %d: %s)\n", binStatus, binHttp.errorToString(binStatus).c_str());
     binHttp.end();
     return;
   }
