@@ -16,6 +16,7 @@
 
 #ifdef OTA_VERIFY_TLS
   #include <time.h>
+  #include <esp_sntp.h>
   // Mozilla Root CA bundle symbols already compiled inside the esp32:esp32 Arduino core
   extern const uint8_t rootca_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
   extern const uint8_t rootca_crt_bundle_end[]   asm("_binary_x509_crt_bundle_end");
@@ -284,10 +285,7 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
 // or transport-only encryption (default, relies on ECDSA signature + WAN IP check).
 static bool _configureTlsClient(WiFiClientSecure& client) {
 #ifdef OTA_VERIFY_TLS
-  if (!_ntpSynced && time(nullptr) < 1700000000) {
-    OTA_LOG("[OTA] Waiting for NTP time sync before TLS check...");
-    return false;
-  }
+  if (!_ntpSynced) return false;
   client.setCACertBundle(rootca_crt_bundle_start, rootca_crt_bundle_end - rootca_crt_bundle_start);
   return true;
 #else
@@ -600,7 +598,7 @@ inline void loopSecureOTA() {
 
 #ifdef OTA_MANIFEST_URL
   #ifdef OTA_VERIFY_TLS
-    if (!_ntpSynced && time(nullptr) < 1700000000) return;
+    if (!_ntpSynced) return;
   #endif
   if (millis() - _lastOtaCheck >= OTA_CHECK_INTERVAL_MS) {
     forceOtaCheck();
