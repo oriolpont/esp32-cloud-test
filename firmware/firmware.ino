@@ -2,8 +2,7 @@
 #define DEBUG_SERIAL
 #define OTA_AP_NAME "LivingRoom-Sensor-Setup"
 #define OTA_AP_PASSWORD "Aegitag7"
-#define OTA_ENABLE_LOCAL_UPDATE
-#define OTA_VERIFY_TLS
+// #define OTA_VERIFY_TLS
 // 1. Paste your ota_public.pem directly between R"EOF( and )EOF"
 // 2. Uncomment #define OTA_PUBKEY_SET to allow compilation
 #define OTA_PUBKEY_SET
