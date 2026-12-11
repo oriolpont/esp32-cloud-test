@@ -363,6 +363,7 @@ static int _wanGet(WiFiClientSecure& client, HTTPClient& http, const String& ini
       OTA_LOGF("url not WAN: %s\n", currentUrl.c_str());
       return -1;
     }
+    _configureTlsClient(client, isSecure);
     if (!http.begin(client, currentUrl)) {
       OTA_LOGF("Client won't begin: %s\n", currentUrl.c_str());
       return -1;
