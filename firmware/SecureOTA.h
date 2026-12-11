@@ -379,6 +379,14 @@ static int _wanGet(WiFiClientSecure& client, HTTPClient& http, const String& ini
       currentUrl = nextUrl;
       continue;
     }
+
+    if (code < 0) {
+      char errBuf[128];
+      int tlsErr = client.lastError(errBuf, sizeof(errBuf));
+      OTA_LOGF("[OTA] TLS/HTTP error on %s -> HTTP=%d, mbedTLS=-0x%04x (%s)\n",
+               currentUrl.c_str(), code, -tlsErr, errBuf);
+    }
+    
     return code; // Caller handles 200 (and calls http.end() when finished reading stream)
   }
 
