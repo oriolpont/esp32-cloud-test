@@ -363,7 +363,14 @@ static int _wanGet(WiFiClientSecure& client, HTTPClient& http, const String& ini
       OTA_LOGF("url not WAN: %s\n", currentUrl.c_str());
       return -1;
     }
+
+    client = WiFiClientSecure();  // Reset SSL context cleanly between redirect hops
     _configureTlsClient(client, isSecure);
+    http.collectHeaders(headerKeys, 1);
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    http.setTimeout(OTA_DOWNLOAD_TIMEOUT_MS);
+    http.setUserAgent("ESP32-SecureOTA/" FW_VERSION);
+    
     if (!http.begin(client, currentUrl)) {
       OTA_LOGF("Client won't begin: %s\n", currentUrl.c_str());
       return -1;
