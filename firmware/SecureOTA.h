@@ -30,11 +30,12 @@
 
 // =========================================================================
 // HARDWARE & BOARD ASSUMPTIONS:
-// - Designed for standard ESP32-C3 and ESP32-C6 dev boards (e.g. SuperMini,
-//   DevKitM/C), which include the onboard BOOT button on GPIO 9 (active LOW).
-// - Identical C++ code for C3 and C6; only switch --fqbn in build-ota.yml:
-//     ESP32-C3: esp32:esp32:esp32c3:CDCOnBoot=cdc
-//     ESP32-C6: esp32:esp32:esp32c6:CDCOnBoot=cdc
+// - Designed for standard ESP32-C3, ESP32-C6, and ESP32-S3 dev boards
+//   (e.g. SuperMini, DevKitM/C), which include the onboard BOOT button.
+// - Identical C++ code across C3, C6, and S3; only switch --fqbn in build-ota.yml:
+//     ESP32-C3: esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=min_spiffs
+//     ESP32-C6: esp32:esp32:esp32c6:CDCOnBoot=cdc,PartitionScheme=min_spiffs
+//     ESP32-S3: esp32:esp32:esp32s3:CDCOnBoot=cdc,PartitionScheme=min_spiffs
 // - Cryptographic protocol: ECDSA with NIST P-256 curve, SHA-256 digest,
 //   ASN.1 DER signature encoding, and PEM SubjectPublicKeyInfo public key.
 // =========================================================================
@@ -65,7 +66,7 @@
 #endif
 
 #ifndef OTA_RESET_PIN
-#define OTA_RESET_PIN 9  // Onboard BOOT button on standard ESP32-C3/C6 dev boards (-1 to disable)
+#define OTA_RESET_PIN 9  // Onboard BOOT button on standard C3/C6 dev boards (GPIO 0 on S3; -1 to disable)
 #endif
 
 #ifndef OTA_CHECK_INTERVAL_MS
@@ -81,7 +82,7 @@
 #endif
 
 #ifndef OTA_DOWNLOAD_TIMEOUT_MS
-#define OTA_DOWNLOAD_TIMEOUT_MS 15000UL  // Abort download if no bytes arrive for 15s (prevents loop hang)
+#define OTA_DOWNLOAD_TIMEOUT_MS 15000UL  // Network inactivity & socket close timeout in ms
 #endif
 
 #ifndef OTA_MAX_MANIFEST_BYTES
@@ -110,6 +111,27 @@ static void (*onOTAStart)() = nullptr;
 static void (*onOTAEnd)(bool success) = nullptr;
 
 static unsigned long _lastOtaCheck = 0;
+
+// Cross-core spinlock guard ensuring single-threaded OTA execution on single- and dual-core ESP32s (S3)
+static portMUX_TYPE _otaMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool _otaBusy = false;
+
+static bool _tryClaimOta() {
+  bool claimed = false;
+  portENTER_CRITICAL(&_otaMux);
+  if (!_otaBusy && !Update.isRunning()) {
+    _otaBusy = true;
+    claimed = true;
+  }
+  portEXIT_CRITICAL(&_otaMux);
+  return claimed;
+}
+
+static void _releaseOta() {
+  portENTER_CRITICAL(&_otaMux);
+  _otaBusy = false;
+  portEXIT_CRITICAL(&_otaMux);
+}
 
 // Strict single-character hex decoder (rejects malformed strings like "1G" that sscanf accepts)
 static int _hexCharToVal(char c) {
@@ -175,7 +197,7 @@ static bool _verifyOtaSignature(const uint8_t* hash, const String& sigHex) {
 }
 
 // Polls the BOOT button during normal runtime; holding for 3s wipes saved Wi-Fi and opens setup AP.
-// Note: Do not hold GPIO 9 before power-on, as that traps the chip in the ROM bootloader.
+// Note: Do not hold the strapping pin before power-on, as that traps the chip in the ROM bootloader.
 static void _checkResetButton() {
 #if OTA_RESET_PIN >= 0
   static bool isPressing = false;
@@ -206,6 +228,7 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
   static mbedtls_sha256_context localShaCtx;
   static uint8_t localShaHash[32];
   static bool localHashReady = false;
+  static bool localSlotClaimed = false;
 
   wm.server->on("/update", HTTP_GET, [&wm]() {
     String html =
@@ -228,55 +251,86 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
     [&wm]() {
       String sig = wm.server->arg("sig");
       sig.trim();
-      if (localHashReady && Update.isRunning() &&
+
+      if (localSlotClaimed && localHashReady && Update.isRunning() &&
           sig.length() > 0 && sig.length() <= 256 &&
           _verifyOtaSignature(localShaHash, sig) &&
           Update.end(true) && Update.isFinished()) {
         if (onOTAEnd) onOTAEnd(true);
+        wm.server->sendHeader("Connection", "close");
         wm.server->send(200, "text/plain", "Signed OTA update successful! Rebooting...");
+
+        // Wait for peer to acknowledge HTTP 200 and close TCP connection (bounded by OTA_DOWNLOAD_TIMEOUT_MS)
+        WiFiClient client = wm.server->client();
+        unsigned long start = millis();
+        while (client.connected() && (millis() - start < OTA_DOWNLOAD_TIMEOUT_MS)) {
+          yield();
+        }
+        client.stop();
+
         OTA_LOG("[Local OTA] Update successful! Rebooting...");
         OTA_SERIAL_FLUSH();
-        delay(500);  // Brief pause so HTTP 200 response reaches the browser before Wi-Fi drops
         ESP.restart();
       } else {
         bool wasRunning = Update.isRunning();
         Update.abort();
         if (wasRunning && onOTAEnd) onOTAEnd(false);
-        wm.server->send(403, "text/plain", "OTA rejected: invalid signature or flash error.");
+        wm.server->sendHeader("Connection", "close");
+        wm.server->send(403, "text/plain", "OTA rejected: invalid signature, busy, or flash error.");
         OTA_LOG("[Local OTA] Update rejected!");
       }
       localHashReady = false;
+      if (localSlotClaimed) {
+        localSlotClaimed = false;
+        _releaseOta();
+      }
     },
     [&wm]() {
       HTTPUpload& upload = wm.server->upload();
       if (upload.status == UPLOAD_FILE_START) {
+        if (!_tryClaimOta()) {
+          OTA_LOG("[Local OTA] Another OTA operation is already in progress.");
+          return;
+        }
+        localSlotClaimed = true;
         localHashReady = false;
         OTA_LOGF("[Local OTA] Receiving: %s\n", upload.filename.c_str());
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
           OTA_LOG("[Local OTA] Not enough flash space.");
+          localSlotClaimed = false;
+          _releaseOta();
           return;
         }
         if (onOTAStart) onOTAStart();
         mbedtls_sha256_init(&localShaCtx);
         mbedtls_sha256_starts(&localShaCtx, 0);
       } else if (upload.status == UPLOAD_FILE_WRITE) {
-        if (Update.isRunning()) {
+        if (localSlotClaimed && Update.isRunning()) {
           mbedtls_sha256_update(&localShaCtx, upload.buf, upload.currentSize);
           if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
             OTA_LOG("[Local OTA] Flash write error.");
             Update.abort();
+            if (onOTAEnd) onOTAEnd(false);
           }
         }
       } else if (upload.status == UPLOAD_FILE_END) {
-        if (Update.isRunning()) {
-          mbedtls_sha256_finish(&localShaCtx, localShaHash);
-          localHashReady = true;
+        if (localSlotClaimed) {
+          if (Update.isRunning()) {
+            mbedtls_sha256_finish(&localShaCtx, localShaHash);
+            localHashReady = true;
+          }
+          mbedtls_sha256_free(&localShaCtx);
         }
-        mbedtls_sha256_free(&localShaCtx);
       } else if (upload.status == UPLOAD_FILE_ABORTED) {
-        localHashReady = false;
-        Update.abort();
-        mbedtls_sha256_free(&localShaCtx);
+        if (localSlotClaimed) {
+          bool wasRunning = Update.isRunning();
+          Update.abort();
+          if (wasRunning && onOTAEnd) onOTAEnd(false);
+          mbedtls_sha256_free(&localShaCtx);
+          localHashReady = false;
+          localSlotClaimed = false;
+          _releaseOta();
+        }
       }
     }
   );
@@ -398,6 +452,10 @@ static String _getManifestValue(const String& payload, const char* key) {
 
 static void checkAndApplyOTA() {
   if (WiFi.status() != WL_CONNECTED) return;
+  if (!_tryClaimOta()) {
+    OTA_LOG("[OTA] Another OTA operation is already in progress.");
+    return;
+  }
 
   WiFiClientSecure client;
   HTTPClient http;
@@ -407,6 +465,7 @@ static void checkAndApplyOTA() {
   if (status != 200) {
     OTA_LOGF("[OTA] Manifest check failed (code %d: %s)\n", status, http.errorToString(status).c_str());
     http.end();
+    _releaseOta();
     return;
   }
 
@@ -415,13 +474,17 @@ static void checkAndApplyOTA() {
   if (manifestLen <= 0 || manifestLen > OTA_MAX_MANIFEST_BYTES) {
     OTA_LOG("[OTA] Invalid manifest size, aborting.");
     http.end();
+    _releaseOta();
     return;
   }
 
   String payload = http.getString();
   http.end();
 
-  if (payload.length() > OTA_MAX_MANIFEST_BYTES) return;
+  if (payload.length() > OTA_MAX_MANIFEST_BYTES) {
+    _releaseOta();
+    return;
+  }
 
   String remoteVersion = _getManifestValue(payload, "version");
   String binUrl        = _getManifestValue(payload, "url");
@@ -429,12 +492,14 @@ static void checkAndApplyOTA() {
 
   if (remoteVersion.length() == 0 || binUrl.length() == 0 || signatureHex.length() == 0) {
     OTA_LOG("[OTA] Missing version, url, or signature in manifest.");
+    _releaseOta();
     return;
   }
 
   // Allows both upgrades and intentional rollbacks whenever the latest GitHub tag differs
   if (remoteVersion == FW_VERSION) {
     OTA_LOGF("[OTA] Up to date (v%s).\n", FW_VERSION);
+    _releaseOta();
     return;
   }
 
@@ -446,6 +511,7 @@ static void checkAndApplyOTA() {
   if (binStatus != 200) {
     OTA_LOGF("[OTA] Binary download failed (code %d: %s)\n", binStatus, binHttp.errorToString(binStatus).c_str());
     binHttp.end();
+    _releaseOta();
     return;
   }
 
@@ -454,6 +520,7 @@ static void checkAndApplyOTA() {
   if (contentLength <= 0 || !Update.begin(contentLength)) {
     OTA_LOG("[OTA] Invalid size or not enough flash space.");
     binHttp.end();
+    _releaseOta();
     return;
   }
 
@@ -487,8 +554,10 @@ static void checkAndApplyOTA() {
         if (Update.write(buff, bytesRead) != bytesRead) {
           OTA_LOG("[OTA] Flash write error.");
           Update.abort();
+          if (onOTAEnd) onOTAEnd(false);
           mbedtls_sha256_free(&shaCtx);
           binHttp.end();
+          _releaseOta();
           return;
         }
         totalWritten += bytesRead;
@@ -496,8 +565,10 @@ static void checkAndApplyOTA() {
     } else if (millis() - lastDataTime > OTA_DOWNLOAD_TIMEOUT_MS) {
       OTA_LOG("[OTA] Download stalled (timeout). Aborting.");
       Update.abort();
+      if (onOTAEnd) onOTAEnd(false);
       mbedtls_sha256_free(&shaCtx);
       binHttp.end();
+      _releaseOta();
       return;
     }
     // Unconditional yield keeps FreeRTOS Wi-Fi/TCP tasks and Task Watchdog fed during bursts
@@ -512,6 +583,8 @@ static void checkAndApplyOTA() {
   if (totalWritten != (size_t)contentLength) {
     OTA_LOG("[OTA] Incomplete download. Aborting.");
     Update.abort();
+    if (onOTAEnd) onOTAEnd(false);
+    _releaseOta();
     return;
   }
 
@@ -520,6 +593,7 @@ static void checkAndApplyOTA() {
     OTA_LOG("[OTA] Untrusted firmware rejected! Aborting.");
     Update.abort();
     if (onOTAEnd) onOTAEnd(false);
+    _releaseOta();
     return;
   }
 
@@ -531,6 +605,7 @@ static void checkAndApplyOTA() {
   } else {
     OTA_LOGF("[OTA] Update failed: #%d\n", Update.getError());
     if (onOTAEnd) onOTAEnd(false);
+    _releaseOta();
   }
 }
 
