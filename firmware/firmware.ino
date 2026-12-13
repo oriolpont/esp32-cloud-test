@@ -19,13 +19,16 @@ const char* OTA_PUBLIC_KEY_BACKUP = "";
 #define STATUS_LED 8  // Active-LOW blue LED on ESP32-C3 SuperMini
 
 void setup() {
-  // 1. Initialize hardware pins FIRST so onOTAStart can use them during boot-time OTA
   pinMode(STATUS_LED, OUTPUT);
-  digitalWrite(STATUS_LED, HIGH);  // LED OFF initially
+  digitalWrite(STATUS_LED, HIGH); // OFF
 
-  // 2. Register hook BEFORE setupSecureOTA()
   onOTAStart = []() {
-    digitalWrite(STATUS_LED, LOW);   // Solid ON while downloading & flashing firmware
+    digitalWrite(STATUS_LED, LOW);   // Solid ON during OTA
+  };
+  onOTAEnd = [](bool success) {
+    if (!success) {
+      digitalWrite(STATUS_LED, HIGH); // Turn LED back OFF if OTA aborted/rejected
+    }
   };
 
   setupSecureOTA();
