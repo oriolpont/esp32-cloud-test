@@ -105,8 +105,9 @@
   #define OTA_LOGF(...)      ((void)0)
 #endif
 
-// Optional callback triggered right after Update.begin() succeeds (e.g. to shut off relays)
+// Optional callbacks triggered when OTA flash begins and finishes/aborts
 static void (*onOTAStart)() = nullptr;
+static void (*onOTAEnd)(bool success) = nullptr;
 
 static unsigned long _lastOtaCheck = 0;
 
@@ -227,18 +228,20 @@ static void _registerSignedLocalUpdate(WiFiManager& wm) {
     [&wm]() {
       String sig = wm.server->arg("sig");
       sig.trim();
-
       if (localHashReady && Update.isRunning() &&
           sig.length() > 0 && sig.length() <= 256 &&
           _verifyOtaSignature(localShaHash, sig) &&
           Update.end(true) && Update.isFinished()) {
+        if (onOTAEnd) onOTAEnd(true);
         wm.server->send(200, "text/plain", "Signed OTA update successful! Rebooting...");
         OTA_LOG("[Local OTA] Update successful! Rebooting...");
         OTA_SERIAL_FLUSH();
         delay(500);  // Brief pause so HTTP 200 response reaches the browser before Wi-Fi drops
         ESP.restart();
       } else {
+        bool wasRunning = Update.isRunning();
         Update.abort();
+        if (wasRunning && onOTAEnd) onOTAEnd(false);
         wm.server->send(403, "text/plain", "OTA rejected: invalid signature or flash error.");
         OTA_LOG("[Local OTA] Update rejected!");
       }
@@ -516,15 +519,18 @@ static void checkAndApplyOTA() {
   if (!_verifyOtaSignature(hash, signatureHex)) {
     OTA_LOG("[OTA] Untrusted firmware rejected! Aborting.");
     Update.abort();
+    if (onOTAEnd) onOTAEnd(false);
     return;
   }
 
   if (Update.end() && Update.isFinished()) {
     OTA_LOG("[OTA] Update successful! Rebooting...");
+    if (onOTAEnd) onOTAEnd(true);
     OTA_SERIAL_FLUSH();
     ESP.restart();
   } else {
     OTA_LOGF("[OTA] Update failed: #%d\n", Update.getError());
+    if (onOTAEnd) onOTAEnd(false);
   }
 }
 
