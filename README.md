@@ -35,7 +35,7 @@ Define any of these in `firmware.ino` **before** `#include "SecureOTA.h"` to ove
 | `OTA_PORTAL_TIMEOUT_S` | `180` | Captive portal timeout in seconds before rebooting to retry saved Wi-Fi (default: 3 minutes). |
 | `OTA_WIFI_RECONNECT_MS` | `15000UL` | Minimum interval in milliseconds between Wi-Fi reconnect attempts if connection drops. |
 | `OTA_DOWNLOAD_TIMEOUT_MS` | `15000UL` | Inactivity timeout in milliseconds before aborting a stalled firmware download. |
-| `OTA_MAX_MANIFEST_BYTES` | `2048` | Maximum allowed `firmware.json` size in bytes. |
+| `OTA_MAX_MANIFEST_BYTES` | `2048` | Maximum allowed `firmware.txt` size in bytes. |
 | `OTA_MANIFEST_URL` | *undefined* | Manifest URL for remote GitHub OTA (auto-injected by GitHub Actions; define in `firmware.ino` for initial USB flashes, or omit to disable remote OTA). |
 | `OTA_VERIFY_TLS` | *undefined* | Enables NTP time sync and Mozilla Root CA bundle TLS verification (~60 KB flash). Omit for field/tethered devices that must work without NTP. |
 
