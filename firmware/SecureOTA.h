@@ -1,26 +1,28 @@
 #pragma once
 
 #include <WiFi.h>
+#include <nvs.h>
 
 #ifndef DEBUG_SERIAL
 #define WM_NODEBUG  // Strips WiFiManager's internal debug strings at compile time
 #endif
 #include <WiFiManager.h>
 
-#include <HTTPClient.h>
-#include <WiFiClientSecure.h>
 #include <Update.h>
-#include <vector>
 #include "mbedtls/pk.h"
 #include "mbedtls/sha256.h"
 
-#ifdef OTA_VERIFY_TLS
-  #include <time.h>
-  #include <esp_sntp.h>
-  // Mozilla Root CA bundle symbols already compiled inside the esp32:esp32 Arduino core
-  extern const uint8_t rootca_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
-  extern const uint8_t rootca_crt_bundle_end[]   asm("_binary_x509_crt_bundle_end");
-  static volatile bool _ntpSynced = false;
+#ifdef OTA_MANIFEST_URL
+  #include <HTTPClient.h>
+  #include <WiFiClientSecure.h>
+  #ifdef OTA_VERIFY_TLS
+    #include <time.h>
+    #include <esp_sntp.h>
+    // Mozilla Root CA bundle symbols already compiled inside the esp32:esp32 Arduino core
+    extern const uint8_t rootca_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
+    extern const uint8_t rootca_crt_bundle_end[]   asm("_binary_x509_crt_bundle_end");
+    static volatile bool _ntpSynced = false;
+  #endif
 #endif
 
 // Injected automatically by GitHub Actions (-DFW_VERSION="1.0.6"); fallback for local USB tests
@@ -61,12 +63,8 @@
 #define OTA_AP_NAME "ESP32-OTA-Setup"
 #endif
 
-#ifndef OTA_AP_PASSWORD
-#define OTA_AP_PASSWORD nullptr  // Auto-injected if OTA_AP_PASSWORD GitHub Secret is set (8+ chars), else open AP
-#endif
-
 #ifndef OTA_RESET_PIN
-#define OTA_RESET_PIN 9  // Onboard BOOT button on standard C3/C6 dev boards (GPIO 0 on S3; -1 to disable)
+#define OTA_RESET_PIN 9  // Onboard BOOT button on standard ESP32-C3/C6 dev boards; it's usually 0 on S3 boards (-1 to disable)
 #endif
 
 #ifndef OTA_CHECK_INTERVAL_MS
@@ -133,6 +131,66 @@ static void _releaseOta() {
   portEXIT_CRITICAL(&_otaMux);
 }
 
+// NVS helpers for optional user-provisioned setup AP WPA2 password
+static String _loadApPassword() {
+  nvs_handle_t handle;
+  if (nvs_open("ota_cfg", NVS_READONLY, &handle) != ESP_OK) return "";
+
+  char buf[64] = {0};
+  size_t len = sizeof(buf);
+  esp_err_t err = nvs_get_str(handle, "ap_pass", buf, &len);
+  nvs_close(handle);
+
+  if (err != ESP_OK) return "";
+  String pass(buf);
+  return (pass.length() >= 8 && pass.length() <= 63) ? pass : "";
+}
+
+static void _saveApPassword(const String& rawPass) {
+  String pass = rawPass;
+  pass.trim();
+  if (pass.length() == 0) return;  // Leave existing password unchanged when field is submitted blank
+
+  if (pass.length() < 8 || pass.length() > 63) {
+    OTA_LOG("[WiFi] Rejected AP password (must be 8-63 characters for WPA2).");
+    return;
+  }
+
+  nvs_handle_t handle;
+  if (nvs_open("ota_cfg", NVS_READWRITE, &handle) == ESP_OK) {
+    nvs_set_str(handle, "ap_pass", pass.c_str());
+    nvs_commit(handle);
+    nvs_close(handle);
+    OTA_LOG("[WiFi] Saved custom setup AP password to NVS.");
+  }
+}
+
+static void _clearApPassword() {
+  nvs_handle_t handle;
+  if (nvs_open("ota_cfg", NVS_READWRITE, &handle) == ESP_OK) {
+    nvs_erase_key(handle, "ap_pass");
+    nvs_commit(handle);
+    nvs_close(handle);
+  }
+}
+
+// Extracts the value for "key=" from a newline-delimited key=value manifest (firmware.txt)
+static String _getManifestValue(const String& payload, const char* key) {
+  size_t keyLen = strlen(key);
+  int start = 0;
+  while (start < (int)payload.length()) {
+    int end = payload.indexOf('\n', start);
+    if (end < 0) end = payload.length();
+    String line = payload.substring(start, end);
+    line.trim();
+    if (line.startsWith(key) && line.charAt(keyLen) == '=') {
+      return line.substring(keyLen + 1);
+    }
+    start = end + 1;
+  }
+  return "";
+}
+
 // Strict single-character hex decoder (rejects malformed strings like "1G" that sscanf accepts)
 static int _hexCharToVal(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -196,7 +254,7 @@ static bool _verifyOtaSignature(const uint8_t* hash, const String& sigHex) {
   return false;
 }
 
-// Polls the BOOT button during normal runtime; holding for 3s wipes saved Wi-Fi and opens setup AP.
+// Polls the BOOT button during normal runtime; holding for 3s wipes saved Wi-Fi & AP password and opens setup AP.
 // Note: Do not hold the strapping pin before power-on, as that traps the chip in the ROM bootloader.
 static void _checkResetButton() {
 #if OTA_RESET_PIN >= 0
@@ -208,7 +266,8 @@ static void _checkResetButton() {
       isPressing = true;
       pressStart = millis();
     } else if (millis() - pressStart >= 3000) {
-      OTA_LOG("[WiFi] Reset button held for 3s -> wiping Wi-Fi & rebooting...");
+      OTA_LOG("[WiFi] Reset button held for 3s -> wiping Wi-Fi & AP password, rebooting...");
+      _clearApPassword();
       WiFiManager wm;
       wm.resetSettings();  // Synchronous NVS write; safe to reboot immediately after
       OTA_SERIAL_FLUSH();
@@ -222,118 +281,180 @@ static void _checkResetButton() {
 
 #ifndef OTA_DISABLE_LOCAL_UPDATE
 // Replaces WiFiManager's built-in unsigned /update endpoint with an ECDSA-verified uploader.
-// Signature verification runs in the HTTP_POST completion handler after the entire multipart
-// request has been parsed, avoiding any form-field ordering ambiguity across browsers.
+// Accepts firmware.txt (manifest) and firmware.bin in any multipart field order.
 static void _registerSignedLocalUpdate(WiFiManager& wm) {
-  static mbedtls_sha256_context localShaCtx;
-  static uint8_t localShaHash[32];
-  static bool localHashReady = false;
-  static bool localSlotClaimed = false;
+  enum LocalOtaState {
+    LOCAL_OTA_IDLE,    // No upload in progress; lock is free
+    LOCAL_OTA_ACTIVE,  // Lock held; receiving manifest and/or streaming binary to flash
+    LOCAL_OTA_FAILED   // Error occurred mid-upload; resources freed, lock held until HTTP finishes
+  };
 
+  static LocalOtaState state = LOCAL_OTA_IDLE;
+  static bool slotClaimedByUs = false;
+  static mbedtls_sha256_context shaCtx;
+  static uint8_t shaHash[32];
+  static bool shaInitialized = false;
+  static bool binDone = false;
+  static String manifestText;
+
+  // Helper 1: Stops flash + SHA immediately on error, but KEEPS the OTA lock held
+  // while the browser finishes draining the HTTP request (prevents concurrent tab races).
+  auto abortWorkKeepLock = []() {
+    if (Update.isRunning()) {
+      Update.abort();
+      if (onOTAEnd) onOTAEnd(false);
+    }
+    if (shaInitialized) {
+      mbedtls_sha256_free(&shaCtx);
+      shaInitialized = false;
+    }
+    binDone = false;
+    manifestText = "";
+    state = LOCAL_OTA_FAILED;
+  };
+
+  // Helper 2: Full reset back to IDLE once the HTTP request has completely ended.
+  auto resetToIdle = [abortWorkKeepLock]() {
+    if (state != LOCAL_OTA_IDLE) {
+      abortWorkKeepLock();
+      state = LOCAL_OTA_IDLE;
+      slotClaimedByUs = false;
+      _releaseOta();
+    }
+  };
+
+  // 1. GET /update -> Render the two-file upload form (served directly from flash, zero heap allocation)
   wm.server->on("/update", HTTP_GET, [&wm]() {
-    String html =
+    static const char html[] =
       "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
       "<title>Signed OTA Update</title></head><body style='font-family:sans-serif;max-width:420px;margin:2em auto'>"
       "<h2>Signed Firmware Update</h2>"
       "<p style='font-size:0.9em;color:#555'>Note: Captive portal browsers on phones often block file uploads. "
-      "If the file picker does not open, visit <b>http://" + WiFi.softAPIP().toString() + "/update</b> in a regular browser.</p>"
+      "If the file picker does not open, visit <b id='u'>http://192.168.4.1</b> in a regular browser.</p>"
+      "<script>document.getElementById('u').textContent=location.origin+'/update';</script>"
       "<form method='POST' action='/update' enctype='multipart/form-data'>"
-      "<p><label>ECDSA Signature (hex from firmware.txt):<br>"
-      "<input type='text' name='sig' maxlength='256' required style='width:100%;padding:6px'></label></p>"
-      "<p><label>Firmware Binary (.bin):<br>"
+      "<p><label>Release Manifest (firmware.txt):<br>"
+      "<input type='file' name='manifest' accept='.txt' required></label></p>"
+      "<p><label>Firmware Binary (firmware.bin):<br>"
       "<input type='file' name='firmware' accept='.bin' required></label></p>"
       "<p><button type='submit' style='padding:8px 16px'>Verify &amp; Flash</button></p>"
       "</form></body></html>";
     wm.server->send(200, "text/html", html);
   });
 
-  wm.server->on("/update", HTTP_POST,
-    [&wm]() {
-      String sig = wm.server->arg("sig");
-      sig.trim();
+  // 2. POST /update -> Step A: Stream incoming file chunks (runs before completion handler)
+  auto onFileChunk = [&wm, abortWorkKeepLock]() {
+    HTTPUpload& upload = wm.server->upload();
 
-      if (localSlotClaimed && localHashReady && Update.isRunning() &&
-          sig.length() > 0 && sig.length() <= 256 &&
-          _verifyOtaSignature(localShaHash, sig) &&
-          Update.end(true) && Update.isFinished()) {
-        if (onOTAEnd) onOTAEnd(true);
-        wm.server->sendHeader("Connection", "close");
-        wm.server->send(200, "text/plain", "Signed OTA update successful! Rebooting...");
-
-        // Wait for peer to acknowledge HTTP 200 and close TCP connection (bounded by OTA_DOWNLOAD_TIMEOUT_MS)
-        WiFiClient client = wm.server->client();
-        unsigned long start = millis();
-        while (client.connected() && (millis() - start < OTA_DOWNLOAD_TIMEOUT_MS)) {
-          yield();
-        }
-        client.stop();
-
-        OTA_LOG("[Local OTA] Update successful! Rebooting...");
-        OTA_SERIAL_FLUSH();
-        ESP.restart();
-      } else {
-        bool wasRunning = Update.isRunning();
-        Update.abort();
-        if (wasRunning && onOTAEnd) onOTAEnd(false);
-        wm.server->sendHeader("Connection", "close");
-        wm.server->send(403, "text/plain", "OTA rejected: invalid signature, busy, or flash error.");
-        OTA_LOG("[Local OTA] Update rejected!");
-      }
-      localHashReady = false;
-      if (localSlotClaimed) {
-        localSlotClaimed = false;
-        _releaseOta();
-      }
-    },
-    [&wm]() {
-      HTTPUpload& upload = wm.server->upload();
-      if (upload.status == UPLOAD_FILE_START) {
+    // --- Phase 1: File started ---
+    if (upload.status == UPLOAD_FILE_START) {
+      if (state == LOCAL_OTA_IDLE) {
         if (!_tryClaimOta()) {
-          OTA_LOG("[Local OTA] Another OTA operation is already in progress.");
+          OTA_LOG("[Local OTA] Busy: another OTA operation is already running.");
           return;
         }
-        localSlotClaimed = true;
-        localHashReady = false;
-        OTA_LOGF("[Local OTA] Receiving: %s\n", upload.filename.c_str());
+        slotClaimedByUs = true;
+        state = LOCAL_OTA_ACTIVE;
+        binDone = false;
+        manifestText = "";
+      }
+
+      if (state != LOCAL_OTA_ACTIVE) return;
+
+      if (upload.name == "manifest") {
+        OTA_LOGF("[Local OTA] Receiving manifest: %s\n", upload.filename.c_str());
+      } else if (upload.name == "firmware") {
+        OTA_LOGF("[Local OTA] Receiving binary: %s\n", upload.filename.c_str());
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
           OTA_LOG("[Local OTA] Not enough flash space.");
-          localSlotClaimed = false;
-          _releaseOta();
+          abortWorkKeepLock();
           return;
         }
         if (onOTAStart) onOTAStart();
-        mbedtls_sha256_init(&localShaCtx);
-        mbedtls_sha256_starts(&localShaCtx, 0);
-      } else if (upload.status == UPLOAD_FILE_WRITE) {
-        if (localSlotClaimed && Update.isRunning()) {
-          mbedtls_sha256_update(&localShaCtx, upload.buf, upload.currentSize);
-          if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
-            OTA_LOG("[Local OTA] Flash write error.");
-            Update.abort();
-            if (onOTAEnd) onOTAEnd(false);
-          }
+        mbedtls_sha256_init(&shaCtx);
+        mbedtls_sha256_starts(&shaCtx, 0);
+        shaInitialized = true;
+      }
+      return;
+    }
+
+    // --- Phase 2: File data chunk arrived ---
+    if (upload.status == UPLOAD_FILE_WRITE) {
+      if (state != LOCAL_OTA_ACTIVE) return;
+
+      if (upload.name == "manifest") {
+        if (manifestText.length() + upload.currentSize > OTA_MAX_MANIFEST_BYTES) {
+          OTA_LOG("[Local OTA] Manifest exceeds max size.");
+          abortWorkKeepLock();
+          return;
         }
-      } else if (upload.status == UPLOAD_FILE_END) {
-        if (localSlotClaimed) {
-          if (Update.isRunning()) {
-            mbedtls_sha256_finish(&localShaCtx, localShaHash);
-            localHashReady = true;
-          }
-          mbedtls_sha256_free(&localShaCtx);
-        }
-      } else if (upload.status == UPLOAD_FILE_ABORTED) {
-        if (localSlotClaimed) {
-          bool wasRunning = Update.isRunning();
-          Update.abort();
-          if (wasRunning && onOTAEnd) onOTAEnd(false);
-          mbedtls_sha256_free(&localShaCtx);
-          localHashReady = false;
-          localSlotClaimed = false;
-          _releaseOta();
+        manifestText.concat((const char*)upload.buf, upload.currentSize);
+      } else if (upload.name == "firmware" && shaInitialized) {
+        mbedtls_sha256_update(&shaCtx, upload.buf, upload.currentSize);
+        if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+          OTA_LOG("[Local OTA] Flash write error.");
+          abortWorkKeepLock();
+          return;
         }
       }
+      return;
     }
-  );
+
+    // --- Phase 3: File finished ---
+    if (upload.status == UPLOAD_FILE_END) {
+      if (state == LOCAL_OTA_ACTIVE && upload.name == "firmware" && shaInitialized) {
+        mbedtls_sha256_finish(&shaCtx, shaHash);
+        mbedtls_sha256_free(&shaCtx);
+        shaInitialized = false;
+        binDone = true;
+      }
+      return;
+    }
+
+    // --- Phase 4: Client disconnected/cancelled mid-upload ---
+    if (upload.status == UPLOAD_FILE_ABORTED) {
+      if (state != LOCAL_OTA_IDLE) {
+        OTA_LOG("[Local OTA] Upload aborted by client.");
+        abortWorkKeepLock();
+      }
+    }
+  };
+
+  // 3. POST /update -> Step B: Verify signature & activate partition after both files finish
+  auto onUploadComplete = [&wm, resetToIdle]() {
+    String sig = _getManifestValue(manifestText, "signature");
+    sig.trim();
+
+    bool verified = (state == LOCAL_OTA_ACTIVE) &&
+                    binDone &&
+                    (sig.length() > 0 && sig.length() <= 256) &&
+                    _verifyOtaSignature(shaHash, sig) &&
+                    Update.end(true) &&
+                    Update.isFinished();
+
+    if (verified) {
+      if (onOTAEnd) onOTAEnd(true);
+      wm.server->sendHeader("Connection", "close");
+      wm.server->send(200, "text/plain", "Signed OTA update successful! Rebooting...");
+
+      WiFiClient client = wm.server->client();
+      unsigned long start = millis();
+      while (client.connected() && (millis() - start < OTA_DOWNLOAD_TIMEOUT_MS)) {
+        yield();
+      }
+      client.stop();
+
+      OTA_LOG("[Local OTA] Update successful! Rebooting...");
+      OTA_SERIAL_FLUSH();
+      ESP.restart();
+    } else {
+      resetToIdle();
+      wm.server->send(403, "text/plain", "OTA rejected: invalid signature, manifest mismatch, busy, or flash error.");
+      OTA_LOG("[Local OTA] Update rejected!");
+    }
+  };
+
+  wm.server->on("/update", HTTP_POST, onUploadComplete, onFileChunk);
 }
 #endif
 
@@ -366,39 +487,64 @@ static bool _isPublicWanIP(const IPAddress& ip) {
   return true;
 }
 
-// Extracts hostname from an https:// URL, resolves DNS, and verifies it points to a public WAN IP
-static bool _isWanUrl(const String& url) {
+// Parses an https:// URL, enforces port 443, resolves DNS once, and verifies a public WAN IPv4 address.
+static bool _resolveAndValidateWanUrl(const String& url, String& outHost, String& outPath, IPAddress& outIp) {
   if (!url.startsWith("https://")) return false;
-  int hostStart = 8; // strlen("https://")
+  const int hostStart = 8; // strlen("https://")
+
   int slashIdx = url.indexOf('/', hostStart);
-  int colonIdx = url.indexOf(':', hostStart);
-  int hostEnd = url.length();
-  if (slashIdx > 0 && slashIdx < hostEnd) hostEnd = slashIdx;
-  if (colonIdx > 0 && colonIdx < hostEnd) hostEnd = colonIdx;
+  int queryIdx = url.indexOf('?', hostStart);
+  int fragIdx  = url.indexOf('#', hostStart);
 
-  String host = url.substring(hostStart, hostEnd);
-  if (host.length() == 0) return false;
+  int authorityEnd = url.length();
+  if (slashIdx >= 0 && slashIdx < authorityEnd) authorityEnd = slashIdx;
+  if (queryIdx >= 0 && queryIdx < authorityEnd) authorityEnd = queryIdx;
+  if (fragIdx  >= 0 && fragIdx  < authorityEnd) authorityEnd = fragIdx;
 
-  IPAddress resolvedIp;
-  if (!WiFi.hostByName(host.c_str(), resolvedIp)) {
-    OTA_LOGF("[OTA] DNS resolution failed for %s\n", host.c_str());
+  String authority = url.substring(hostStart, authorityEnd);
+  if (authority.length() == 0) return false;
+
+  // Reject URL userinfo syntax (user@host) to prevent parser confusion
+  if (authority.indexOf('@') >= 0) return false;
+
+  // Enforce port 443 only (no port specified or explicit :443)
+  int colonIdx = authority.indexOf(':');
+  if (colonIdx >= 0) {
+    String portStr = authority.substring(colonIdx + 1);
+    if (portStr != "443") {
+      OTA_LOGF("[OTA] Blocked non-443 port in URL: %s\n", url.c_str());
+      return false;
+    }
+    outHost = authority.substring(0, colonIdx);
+  } else {
+    outHost = authority;
+  }
+
+  if (outHost.length() == 0) return false;
+  outPath = (slashIdx >= 0) ? url.substring(slashIdx) : "/";
+
+  if (!WiFi.hostByName(outHost.c_str(), outIp)) {
+    OTA_LOGF("[OTA] DNS resolution failed for %s\n", outHost.c_str());
     return false;
   }
 
-  if (!_isPublicWanIP(resolvedIp)) {
-    OTA_LOGF("[OTA] Blocked non-WAN target %s (%s)!\n", host.c_str(), resolvedIp.toString().c_str());
+  if (!_isPublicWanIP(outIp)) {
+    OTA_LOGF("[OTA] Blocked non-WAN target %s (%s)!\n", outHost.c_str(), outIp.toString().c_str());
     return false;
   }
   return true;
 }
 
-// Performs an HTTPS GET while manually following up to 4 redirects and verifying every hop resolves to WAN
+// Performs an HTTPS GET while following up to 4 redirects, enforcing port 443 + WAN IP on every hop
+// and pinning the validated IP to prevent DNS rebinding (TOCTOU) between resolution and connect.
 static int _wanGet(WiFiClientSecure& client, HTTPClient& http, const String& initialUrl) {
   String currentUrl = initialUrl;
   const char* headerKeys[] = {"Location"};
 
   for (int hop = 0; hop < 5; hop++) {
-    if (!_isWanUrl(currentUrl)) return -1;
+    String host, path;
+    IPAddress resolvedIp;
+    if (!_resolveAndValidateWanUrl(currentUrl, host, path, resolvedIp)) return -1;
 
     // Reset SSL context cleanly between redirect hops so CA bundle state is preserved
     client = WiFiClientSecure();
@@ -409,9 +555,25 @@ static int _wanGet(WiFiClientSecure& client, HTTPClient& http, const String& ini
     http.setTimeout(OTA_DOWNLOAD_TIMEOUT_MS);
     http.setUserAgent("ESP32-SecureOTA/" FW_VERSION);
 
-    if (!http.begin(client, currentUrl)) return -1;
+#ifdef OTA_VERIFY_TLS
+    // Pass hostname so TLS SNI and X.509 SAN validation match the certificate
+    if (!http.begin(client, host, 443, path, true)) return -1;
+#else
+    // Connect directly to the already-validated IP (zero second DNS lookup possible)
+    if (!http.begin(client, resolvedIp.toString(), 443, path, true)) return -1;
+    http.addHeader("Host", host);
+#endif
 
     int code = http.GET();
+
+    // Post-connect IP verification: catches TTL=0 DNS rebinding even when OTA_VERIFY_TLS uses hostname
+    if (code > 0 && client.remoteIP() != resolvedIp) {
+      OTA_LOGF("[OTA] DNS rebinding detected! Expected %s, connected to %s\n",
+               resolvedIp.toString().c_str(), client.remoteIP().toString().c_str());
+      http.end();
+      return -1;
+    }
+
     if (code < 0) {
 #ifdef DEBUG_SERIAL
       char errBuf[128];
@@ -433,23 +595,6 @@ static int _wanGet(WiFiClientSecure& client, HTTPClient& http, const String& ini
   return -1;
 }
 
-// Extracts the value for "key=" from a newline-delimited key=value manifest
-static String _getManifestValue(const String& payload, const char* key) {
-  String prefix = String(key) + "=";
-  int start = 0;
-  while (start < (int)payload.length()) {
-    int end = payload.indexOf('\n', start);
-    if (end < 0) end = payload.length();
-    String line = payload.substring(start, end);
-    line.trim();
-    if (line.startsWith(prefix)) {
-      return line.substring(prefix.length());
-    }
-    start = end + 1;
-  }
-  return "";
-}
-
 static void checkAndApplyOTA() {
   if (WiFi.status() != WL_CONNECTED) return;
   if (!_tryClaimOta()) {
@@ -457,29 +602,33 @@ static void checkAndApplyOTA() {
     return;
   }
 
-  WiFiClientSecure client;
-  HTTPClient http;
-  OTA_LOG("[OTA] Checking GitHub for updates...");
+  String payload;
+  // Scope manifest TLS client so its heap buffers are freed before opening binClient
+  {
+    WiFiClientSecure client;
+    HTTPClient http;
+    OTA_LOG("[OTA] Checking GitHub for updates...");
 
-  int status = _wanGet(client, http, OTA_MANIFEST_URL);
-  if (status != 200) {
-    OTA_LOGF("[OTA] Manifest check failed (code %d: %s)\n", status, http.errorToString(status).c_str());
+    int status = _wanGet(client, http, OTA_MANIFEST_URL);
+    if (status != 200) {
+      OTA_LOGF("[OTA] Manifest check failed (code %d: %s)\n", status, http.errorToString(status).c_str());
+      http.end();
+      _releaseOta();
+      return;
+    }
+
+    // Require a valid Content-Length within bounds so chunked/huge responses cannot exhaust RAM
+    int manifestLen = http.getSize();
+    if (manifestLen <= 0 || manifestLen > OTA_MAX_MANIFEST_BYTES) {
+      OTA_LOG("[OTA] Invalid manifest size, aborting.");
+      http.end();
+      _releaseOta();
+      return;
+    }
+
+    payload = http.getString();
     http.end();
-    _releaseOta();
-    return;
   }
-
-  // Require a valid Content-Length within bounds so chunked/huge responses cannot exhaust RAM
-  int manifestLen = http.getSize();
-  if (manifestLen <= 0 || manifestLen > OTA_MAX_MANIFEST_BYTES) {
-    OTA_LOG("[OTA] Invalid manifest size, aborting.");
-    http.end();
-    _releaseOta();
-    return;
-  }
-
-  String payload = http.getString();
-  http.end();
 
   if (payload.length() > OTA_MAX_MANIFEST_BYTES) {
     _releaseOta();
@@ -502,6 +651,8 @@ static void checkAndApplyOTA() {
     _releaseOta();
     return;
   }
+
+  payload = String();  // Free manifest heap buffer before binClient allocates TLS buffers
 
   OTA_LOGF("[OTA] New version v%s found (current v%s)! Downloading...\n", remoteVersion.c_str(), FW_VERSION);
 
@@ -626,21 +777,35 @@ inline void setupSecureOTA() {
 
   // Scope WiFiManager so its WebServer/DNSServer buffers are freed before TLS handshakes
   {
+    String savedApPass = _loadApPassword();
+    const char* apPassPtr = savedApPass.length() >= 8 ? savedApPass.c_str() : nullptr;
+
     WiFiManager wm;
+    WiFiManagerParameter apPassParam(
+      "ap_pass",
+      "Setup AP Password (8-63 chars, optional)",
+      "",
+      63,
+      "type='password' minlength='8' maxlength='63' placeholder='Leave blank for open AP'"
+    );
+    wm.addParameter(&apPassParam);
+    wm.setSaveParamsCallback([&apPassParam]() {
+      _saveApPassword(apPassParam.getValue());
+    });
 
 #ifndef OTA_DISABLE_LOCAL_UPDATE
-    std::vector<const char*> menu = {"wifi", "info", "update", "exit"};
-    wm.setMenu(menu);
+    const char* menu[] = {"wifi", "info", "update", "exit"};
+    wm.setMenu(menu, 4);
     wm.setWebServerCallback([&wm]() { _registerSignedLocalUpdate(wm); });
 #else
     // Strip WiFiManager's built-in unsigned /update endpoint from the captive portal
-    std::vector<const char*> menu = {"wifi", "info", "exit"};
-    wm.setMenu(menu);
+    const char* menu[] = {"wifi", "info", "exit"};
+    wm.setMenu(menu, 3);
 #endif
 
     wm.setConfigPortalTimeout(OTA_PORTAL_TIMEOUT_S);
 
-    if (!wm.autoConnect(OTA_AP_NAME, OTA_AP_PASSWORD)) {
+    if (!wm.autoConnect(OTA_AP_NAME, apPassPtr)) {
       OTA_LOG("[WiFi] Portal timeout -> rebooting to retry saved Wi-Fi...");
       OTA_SERIAL_FLUSH();
       ESP.restart();
@@ -650,7 +815,7 @@ inline void setupSecureOTA() {
 #ifdef OTA_MANIFEST_URL
   #ifdef OTA_VERIFY_TLS
     // Triggered asynchronously by LwIP SNTP the instant UTC time is acquired
-    sntp_set_time_sync_notification_cb([](struct timeval* tv) {
+    sntp_set_time_sync_notification_cb([](struct timeval*) {
       _ntpSynced = true;
     });
     configTime(0, 0, "pool.ntp.org", "time.nist.gov");
