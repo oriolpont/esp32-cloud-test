@@ -24,12 +24,10 @@ jobs:
           ESP_URL="https://espressif.github.io/arduino-esp32/package_esp32_index.json"
           arduino-cli config add board_manager.additional_urls "$ESP_URL"
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32@3.1.1
+          arduino-cli core install esp32:esp32@3.3.13
           arduino-cli lib install "WiFiManager@2.0.17"
 
       - name: Compile Firmware
-        env:
-          OTA_AP_PASSWORD: ${{ secrets.OTA_AP_PASSWORD }}
         run: |
           VERSION=${GITHUB_REF_NAME#v}
           REPO=${{ github.repository }}
@@ -41,14 +39,16 @@ jobs:
           # ESP32-C6 with 1.9 MB OTA slots:
           # FQBN="esp32:esp32:esp32c6:CDCOnBoot=cdc,PartitionScheme=min_spiffs"
 
+          # ESP32-S3 with 1.9 MB OTA slots:
+          # FQBN="esp32:esp32:esp32s3:CDCOnBoot=cdc,PartitionScheme=min_spiffs"
+
           EXTRA_FLAGS="-DFW_VERSION=\"$VERSION\" -DOTA_MANIFEST_URL=\"$MANIFEST_URL\""
-          if [ -n "$OTA_AP_PASSWORD" ]; then
-            EXTRA_FLAGS="$EXTRA_FLAGS -DOTA_AP_PASSWORD=\"$OTA_AP_PASSWORD\""
-          fi
 
           arduino-cli compile --fqbn "$FQBN" \
             --build-property "compiler.cpp.extra_flags=$EXTRA_FLAGS" \
             --output-dir build firmware
+
+          mv build/firmware.ino.bin build/firmware.bin
 
       - name: Sign Firmware & Generate Manifest
         env:
@@ -56,9 +56,9 @@ jobs:
         run: |
           VERSION=${GITHUB_REF_NAME#v}
           REPO=${{ github.repository }}
-          BIN_URL="https://github.com/$REPO/releases/download/$GITHUB_REF_NAME/firmware.ino.bin"
+          BIN_URL="https://github.com/$REPO/releases/download/$GITHUB_REF_NAME/firmware.bin"
 
-          SIGNATURE=$(openssl dgst -sha256 -sign <(printf "%s\n" "$OTA_PRIVATE_KEY") build/firmware.ino.bin | xxd -p -c 256)
+          SIGNATURE=$(openssl dgst -sha256 -sign <(printf "%s\n" "$OTA_PRIVATE_KEY") build/firmware.bin | xxd -p -c 256)
 
           cat <<EOF > build/firmware.txt
           version=$VERSION
@@ -70,5 +70,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            build/firmware.ino.bin
+            build/firmware.bin
             build/firmware.txt
